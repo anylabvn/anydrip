@@ -1,0 +1,6 @@
+add_executable(launcher launcher.cpp resources/windows.rc)
+target_include_directories(launcher PRIVATE resources)
+set_target_properties(launcher PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(MINGW)
+  target_link_options(launcher PRIVATE -static)
+endif()

@@ -1,0 +1,10 @@
+/out/
+/dist/
+/state/
+/output/
+/.playwright-cli/
+*.sqlite*
+__pycache__/
+.env
+
+/.ruff_cache/

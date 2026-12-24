@@ -1,0 +1,45 @@
+{
+  "settings": {
+    "retries": 1,
+    "backoffMs": 40,
+    "mode": "adaptive",
+    "active": 3, "deadlineMs":3000
+  },
+  "instances": {
+    "a": {
+      "client": "client-a",
+      "hardware": "vm-a",
+      "installation": "install-a",
+      "account": "a",
+      "session": "alpha",
+      "profile": "desktop",
+      "network": "lab",
+      "steps": [
+        "503",
+        "normal"
+      ]
+    },
+    "b": {
+      "model":"quota/test","account": "b",
+      "session": "beta",
+      "quota": 2,
+      "history": 1,
+      "steps": [
+        "slow"
+      ]
+    },
+    "c": {
+      "account": "c",
+      "session": "gamma",
+      "steps": [
+        "cut"
+      ]
+    }
+  },
+  "requests": [
+    "a",
+    "c",
+    "b",
+    "b"
+  ]
+}
