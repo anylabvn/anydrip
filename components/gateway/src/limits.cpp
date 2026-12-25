@@ -2,19 +2,27 @@
 
 namespace anydrip {
 void Window::trimOld(Tick t) {
-    while (!hits.empty() && hits.front() <= t - 60000)
+    while (!hits.empty() && hits.front() <= t - minuteMs)
         hits.pop_front();
 }
 
-int Window::rate(Tick t) {
-    return int(hits.end() - std::upper_bound(hits.begin(), hits.end(), t - 1000));
+int Window::rate(Tick t) const {
+    return int(hits.end() - std::upper_bound(hits.begin(), hits.end(), t - secondMs));
 }
 
-bool Window::allows(const J &cfg, Tick t) {
+bool Window::allows(const RateLimits &limits, Tick t) { return availableAt(limits, t) <= t; }
+
+Tick Window::availableAt(const RateLimits &limits, Tick t) {
     trimOld(t);
-    int a = cfg.value("active", 0), s = cfg.value("rps", 0), m = cfg.value("rpm", 0);
-    return t >= blocked && (!a || active < a) && (!s || rate(t) < s) && (!m || int(hits.size()) < m) &&
-           (hits.empty() || t - hits.back() >= cfg.value("gapMs", 0));
+    if (limits.active && active >= limits.active)
+        return never;
+    Tick at = std::max(t, blocked);
+    if (limits.rps && rate(t) >= limits.rps)
+        at = std::max(at, hits[hits.size() - std::size_t(limits.rps)] + secondMs);
+    if (limits.rpm && int(hits.size()) >= limits.rpm)
+        at = std::max(at, hits[hits.size() - std::size_t(limits.rpm)] + minuteMs);
+    if (!hits.empty() && limits.gapMs)
+        at = std::max(at, hits.back() + limits.gapMs);
+    return at;
 }
-
 } // namespace anydrip

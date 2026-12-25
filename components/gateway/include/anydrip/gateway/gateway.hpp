@@ -1,46 +1,49 @@
 #pragma once
-#include "anydrip/core/config.hpp"
-#include "anydrip/gateway/limits.hpp"
-#include "anydrip/gateway/request.hpp"
+#include "anydrip/network/http.hpp"
+#include "anydrip/network/trace.hpp"
+#include "anydrip/gateway/output_target.hpp"
 
 namespace anydrip {
-class Gateway {
-    asio::io_context &io;
-    Options opt;
-    J cfg;
-    asio::steady_timer timer;
-    CURLM *multi = curl_multi_init();
-    std::map<std::string, Job> jobs;
-    std::vector<std::weak_ptr<Client>> pendingWrites;
-    std::map<std::string, Window> windows;
-    Window incoming, retries;
-    Tick total = 0, failed = 0, replayed = 0, seq = 0, consumed = 0, waitTotal = 0, timeTotal = 0,
-         upTotal = 0;
-    bool paused = false, drain = false, shutdown = false;
-    std::function<void(J)> log;
+class Settings;
 
-  public:
-    Gateway(asio::io_context &ctx, Options options, J settings, std::function<void(J)> logger);
-    ~Gateway();
-    J stats();
-    void submit(Peer c);
-    void beginShutdown();
-    Gateway(const Gateway &) = delete;
-    Gateway &operator=(const Gateway &) = delete;
-    void configure(J settings);
-    void pause();
-    void resume(bool drainQueue = false);
-    bool cancel(const std::string &id);
-
-  private:
-    J info(Job r);
-    void event(Job r, std::string phase, std::string err = "");
-    bool eligible(Job r, Tick t);
-    void launch(Job r, Tick t);
-    void detach(Job r);
-    void finish(Job r, std::string err, int status = 0, Tick retryMs = 0);
-    void complete(Job r, CURLcode result);
-    void tick();
+struct GatewayEndpoint {
+    std::string router, prefix; // 9Router base URL and path prefix
+    int connections = 0;        // listener cap, also bounds concurrent output forwards
+};
+struct GatewayHooks {
+    Sink event; // request log rows
+    Sink span;  // trace spans, hops "input", "router", "output"
 };
 
+// Composes the input relay (client -> 9Router), the output relay (9Router -> provider) and the
+// server-side series sampler. IO-thread owned. Holds no relay logic of its own.
+class Gateway {
+  public:
+    Gateway(asio::io_context &, GatewayEndpoint, std::shared_ptr<const Settings>, GatewayHooks);
+    ~Gateway();
+    Gateway(const Gateway &) = delete;
+    Gateway &operator=(const Gateway &) = delete;
+
+    // Input side.
+    void submit(Peer client);
+    void pause();
+    void resume(bool drain = false);
+    bool cancel(const std::string &id);
+
+    // Output side. The returned correlation belongs in the RouteLease of this exchange.
+    Correlation forward(Peer client, OutputTarget target, OutputDone done = {});
+    void reject(Peer client, const OutputTarget &target, const std::string &reason, int status = 503,
+                Tick retryMs = 0);
+    void route(const std::string &requestId, const std::string &proxy); // selected raw route
+
+    void configure(std::shared_ptr<const Settings>);
+    void beginShutdown(); // stops the io_context once every response is flushed
+    void setUsableProbe(std::function<int()> usableProxies); // fills series points
+    // {at,startedAt,uptimeMs,input,router:{active,totals,latency,errors,circuits},output:{http},series}
+    J stats();
+
+  private:
+    struct State;
+    std::unique_ptr<State> state;
+};
 } // namespace anydrip

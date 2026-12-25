@@ -35,21 +35,4 @@ void clean(J &j) {
     }
 }
 
-void safeConfig(const J &j) {
-    if (j.is_object())
-        for (auto &[k, v] : j.items()) {
-            require(!secretName(k), "Use keyEnv, never store a secret");
-            safeConfig(v);
-        }
-    else if (j.is_array())
-        for (auto &v : j)
-            safeConfig(v);
-    else if (j.is_string()) {
-        auto s = j.get<std::string>();
-        if (s.find("://") != std::string::npos)
-            require(safeURL(s), "Use a URL without credentials or query");
-        require(!s.starts_with("sk-") && !lower(s).starts_with("bearer "), "Use keyEnv");
-    }
-}
-
 } // namespace anydrip

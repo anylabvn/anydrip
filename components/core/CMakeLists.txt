@@ -1,6 +1,7 @@
 add_library(anydrip_core STATIC
   src/base.cpp
-  src/config.cpp
+  src/settings.cpp
+  src/setting_checks.cpp
   src/metrics.cpp
 )
 target_include_directories(anydrip_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

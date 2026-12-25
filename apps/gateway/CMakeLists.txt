@@ -1,4 +1,4 @@
-add_executable(anydrip main.cpp)
+add_executable(anydrip main.cpp arguments.cpp)
 target_link_libraries(anydrip PRIVATE anydrip_control)
 set_target_properties(anydrip PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(WIN32)

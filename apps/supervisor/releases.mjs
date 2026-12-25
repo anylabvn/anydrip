@@ -20,10 +20,13 @@ export async function atomic(file, data) {
   await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
   await rename(tmp, file);
 }
-async function download(url, max) {
+// Upper bounds on what is accepted from the registry.
+const metadataLimit = 1024 * 1024,
+  archiveLimit = 64 * 1024 * 1024;
+async function download(url, max, timeoutMs) {
   const response = await fetch(url, {
     redirect: "error",
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) throw Error("Upstream HTTP " + response.status);
   const chunks = [];
@@ -35,8 +38,10 @@ async function download(url, max) {
   }
   return Buffer.concat(chunks);
 }
-export async function latest() {
-  const item = JSON.parse(await download(registry + "/latest", 1048576));
+export async function latest(downloadMs) {
+  const item = JSON.parse(
+    await download(registry + "/latest", metadataLimit, downloadMs),
+  );
   if (
     item.name !== "9router" ||
     !version(item.version) ||
@@ -53,7 +58,7 @@ export function verify(bytes, spec) {
   )
     throw Error("Release checksum mismatch");
 }
-export async function archive(folder, spec) {
+export async function archive(folder, spec, downloadMs) {
   const name = "9router-" + spec.version + ".tgz";
   const src = path.join(root, "embedded", name),
     dest = path.join(folder, name);
@@ -61,14 +66,18 @@ export async function archive(folder, spec) {
   const file = existsSync(src) ? src : dest;
   if (existsSync(file)) verify(await readFile(file), spec);
   else {
-    const data = await download(registry + "/-/" + name, 64 * 1024 * 1024);
+    const data = await download(
+      registry + "/-/" + name,
+      archiveLimit,
+      downloadMs,
+    );
     verify(data, spec);
     await writeFile(dest + ".part", data);
     await rename(dest + ".part", dest);
   }
   return file;
 }
-export async function install(directory, spec) {
+export async function install(directory, spec, { downloadMs, unpackMs }) {
   if (!version(spec.version)) throw Error("Invalid version");
   const target = path.join(directory, spec.version);
   const entry = path.join(target, "package", "app", "server.js");
@@ -80,7 +89,7 @@ export async function install(directory, spec) {
       throw Error("Unrecognized local release");
     return entry;
   }
-  const file = await archive(directory, spec);
+  const file = await archive(directory, spec, downloadMs);
   const stage = path.join(directory, "staging-" + randomUUID());
   await mkdir(stage);
   const tar =
@@ -90,7 +99,7 @@ export async function install(directory, spec) {
   const opts = {
     windowsHide: true,
     maxBuffer: 8 * 1024 * 1024,
-    timeout: 45000,
+    timeout: unpackMs,
   };
   const { stdout } = await run(tar, ["-tf", file], opts);
   if (

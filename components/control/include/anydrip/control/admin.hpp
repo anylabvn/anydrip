@@ -1,36 +1,31 @@
 #pragma once
-#include "anydrip/proxy/pool.hpp"
-#include "anydrip/core/metrics.hpp"
+#include "anydrip/core/options.hpp"
 #include "anydrip/gateway/gateway.hpp"
+#include "anydrip/storage/database.hpp"
 
 namespace anydrip {
-class Admin {
-    Database &db;
-    Options opt;
-    J cfg, health;
-    Pool pool;
-    asio::thread_pool providers{2};
-    Tick nextHealth = 0;
-    bool testing = false;
-    void testProviders();
-    void providersCommand(const J &q, Done done);
-    void log(std::string area, std::string event, J meta = J::object());
-    std::atomic_bool busyManager = false;
-    asio::thread_pool managerWorker{1};
-    asio::io_context &io;
-    Gateway &gateway;
+struct ControlContext;
 
+// Local control plane: admin API, bridge, proxy supply and fleet reconciler.
+class Admin {
   public:
+    Admin(Database &db, Options options, asio::io_context &io, Gateway &gateway, SettingsPtr settings);
+    ~Admin();
+    Admin(const Admin &) = delete;
+    Admin &operator=(const Admin &) = delete;
+
+    // Runs on the IO thread after the operator changes settings; set before io.run().
+    void onSettings(std::function<void(SettingsPtr)> listener);
+
+    void pulse();                          // on the control thread, via post()
+    void post(std::function<void()> job);  // to the control thread
+    void serve(Peer client);               // IO thread
+    void tunnel(Peer client, std::string tail);
+    void beginRelayShutdown();
+    void stopRelay();
     void join();
-    void post(std::function<void()> job);
-    void pulse();
-    void serve(Peer c);
-    Admin(Database &db, Options opt, asio::io_context &ctx, Gateway &g);
 
   private:
-    J summary();
-    void action(J q, Done done);
-    void runtime(Peer c, const J &q);
+    std::unique_ptr<ControlContext> context;
 };
-
 } // namespace anydrip

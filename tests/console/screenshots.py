@@ -1,0 +1,62 @@
+"""Captures every console page from the fixture server in both themes and sizes, and reports layout and console errors.
+
+python tests/console/screenshots.py OUTPUT_DIR [scenario] [page,page] [WIDTHxHEIGHT,...]
+"""
+import sys
+import urllib.request
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+BASE = "http://127.0.0.1:20240"
+CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+PAGES = {
+    "overview": "overview", "input": "input", "router": "router", "output": "output", "requests": "requests",
+    "fleets": "fleets/f1", "fleet-new": "fleets/new", "fleet-edit": "fleets/f1/edit", "supply": "supply",
+    "inventory": "inventory", "sources": "sources", "trace": "trace", "events": "events",
+    "config": "config/input", "config-search": "config", "presets": "presets", "system": "system",
+}
+# Reports elements that stick out of the window and any horizontal page scroll.
+LAYOUT = """() => {
+  const found = [], view = document.querySelector('#view');
+  if (document.documentElement.scrollWidth > innerWidth) found.push('page scrolls sideways');
+  if (view.scrollWidth > view.clientWidth + 1) found.push('view scrolls sideways ' + view.scrollWidth + '>' + view.clientWidth);
+  if (view.scrollHeight > view.clientHeight + 1) found.push('view scrolls down ' + view.scrollHeight + '>' + view.clientHeight);
+  const bar = document.querySelector('#status');
+  if (bar.scrollWidth > bar.clientWidth + 1) found.push('status bar cut ' + bar.scrollWidth + '>' + bar.clientWidth);
+  return found;
+}"""
+
+
+def main():
+    out = Path(sys.argv[1])
+    out.mkdir(parents=True, exist_ok=True)
+    scenario = sys.argv[2] if len(sys.argv) > 2 else "normal"
+    names = sys.argv[3].split(",") if len(sys.argv) > 3 and sys.argv[3] else list(PAGES)
+    sizes = [tuple(map(int, size.split("x"))) for size in (sys.argv[4] if len(sys.argv) > 4 else "1366x768,1920x1080").split(",")]
+    urllib.request.urlopen(f"{BASE}/fixture?scenario={scenario}&down=0&fail=").read()
+    with sync_playwright() as play:
+        browser = play.chromium.launch(executable_path=CHROME, headless=True)
+        for width, height in sizes:
+            for theme in ("dark", "light"):
+                context = browser.new_context(viewport={"width": width, "height": height}, color_scheme=theme)
+                page = context.new_page()
+                page.on("console", lambda message: message.type in ("error", "warning") and print("CONSOLE", message.text))
+                page.on("pageerror", lambda error: print("PAGE ERROR", error))
+                for name in names:
+                    page.goto(f"{BASE}/#{PAGES[name]}")
+                    page.wait_for_timeout(700)
+                    if name == "trace" and scenario != "empty":
+                        page.locator(".trace-list tbody tr").nth(5).click()
+                        page.wait_for_timeout(400)
+                    if name == "config-search":
+                        page.locator(".toolbar input[type=search]").fill("thoi gian cho")
+                    for problem in page.evaluate(LAYOUT):
+                        print(name, width, theme, problem)
+                    page.screenshot(path=out / f"{name}-{width}-{theme}{'' if scenario == 'normal' else '-' + scenario}.png")
+                context.close()
+        browser.close()
+
+
+if __name__ == "__main__":
+    main()

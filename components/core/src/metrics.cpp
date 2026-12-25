@@ -30,7 +30,7 @@ J processUsage() {
         ticks = ms;
         prev = t;
     }
-    return {{"cpu", cpu}, {"ram", memory / 1048576}};
+    return {{"cpu", cpu}, {"ramMiB", memory / 1048576}};
 }
 
 } // namespace anydrip

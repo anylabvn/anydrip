@@ -1,0 +1,144 @@
+#include "anydrip/proxy/state.hpp"
+
+namespace anydrip {
+J ProxyRecord::json() const {
+    return {{"sources", sources},      {"allowed", allowed},          {"blocked", blocked},
+            {"quarantined", quarantined}, {"due", due},               {"checkedAt", checkedAt},
+            {"verifiedAt", verifiedAt},   {"cooldownUntil", cooldownUntil}, {"addedAt", addedAt},
+            {"failures", failures},       {"wins", wins},             {"trafficFailures", trafficFailures},
+            {"passed", passed},           {"total", total},           {"ms", ms},
+            {"error", error}};
+}
+
+ProxyRecord ProxyRecord::from(std::string url, const J &stored) {
+    ProxyRecord r;
+    r.url = std::move(url);
+    if (!stored.is_object())
+        return r;
+    for (const auto &source : stored.value("sources", J::array()))
+        if (source.is_string())
+            r.sources.push_back(source.get<std::string>());
+    r.due = stored.value("due", false);
+    r.failures = stored.value("failures", 0);
+    r.wins = stored.value("wins", 0);
+    r.passed = stored.value("passed", 0);
+    r.total = stored.value("total", 0);
+    r.ms = stored.value("ms", 0);
+    r.error = str(stored, "error");
+    if (stored.contains("status")) {
+        // Previous records: a disabled row was a user decision, trusted+approved an explicit allow.
+        r.blocked = !stored.value("enabled", true);
+        r.allowed = stored.value("trusted", false) && stored.value("approved", false);
+        r.quarantined = str(stored, "status") == "quarantine";
+        r.checkedAt = stored.value("checked", Tick(0));
+        r.verifiedAt = stored.value("verified", Tick(0));
+        return r;
+    }
+    r.allowed = stored.value("allowed", false);
+    r.blocked = stored.value("blocked", false);
+    r.quarantined = stored.value("quarantined", false);
+    r.checkedAt = stored.value("checkedAt", Tick(0));
+    r.verifiedAt = stored.value("verifiedAt", Tick(0));
+    r.cooldownUntil = stored.value("cooldownUntil", Tick(0));
+    r.addedAt = stored.value("addedAt", Tick(0));
+    r.trafficFailures = stored.value("trafficFailures", 0);
+    return r;
+}
+
+bool admitted(const ProxyRecord &record, const ProxyPolicy &policy) {
+    if (record.blocked)
+        return false;
+    if (record.allowed || policy.admission == Admission::AnyPassing)
+        return true;
+    if (policy.admission == Admission::Manual)
+        return false;
+    return std::any_of(record.sources.begin(), record.sources.end(),
+                       [&](const std::string &name) { return policy.trustedSources.contains(name); });
+}
+
+const char *stateName(ProxyState state) {
+    switch (state) {
+    case ProxyState::Blocked: return "blocked";
+    case ProxyState::Excluded: return "excluded";
+    case ProxyState::Unadmitted: return "unadmitted";
+    case ProxyState::Cooling: return "cooling";
+    case ProxyState::Quarantine: return "quarantine";
+    case ProxyState::Unchecked: return "unchecked";
+    case ProxyState::Failed: return "failed";
+    case ProxyState::Suspect: return "suspect";
+    case ProxyState::Stale: return "stale";
+    case ProxyState::Usable: return "usable";
+    }
+    return "unchecked";
+}
+
+ProxyVerdict classify(const ProxyRecord &r, const ProxyPolicy &policy, Tick at) {
+    if (r.blocked)
+        return {ProxyState::Blocked, "Người dùng đã chặn proxy này."};
+    if (!policy.protocols.contains(r.protocol()))
+        return {ProxyState::Excluded, "Giao thức của proxy đang bị tắt trong cài đặt."};
+    if (!admitted(r, policy))
+        return {ProxyState::Unadmitted, "Chính sách nhận proxy chưa chấp nhận proxy này."};
+    if (r.cooldownUntil > at)
+        return {ProxyState::Cooling, "Lưu lượng thật báo lỗi kết nối, proxy đang chờ kiểm tra lại."};
+    if (r.quarantined)
+        return {ProxyState::Quarantine, "Kiểm tra lỗi liên tiếp nhiều lần."};
+    if (!r.total && !r.verifiedAt)
+        return {ProxyState::Unchecked, "Chưa được kiểm tra."};
+    if (r.failures > 0)
+        return r.verifiedAt ? ProxyVerdict{ProxyState::Suspect, "Lần kiểm tra gần nhất bị lỗi."}
+                            : ProxyVerdict{ProxyState::Failed, "Chưa lần kiểm tra nào đạt."};
+    if (!r.verifiedAt || at - r.verifiedAt >= policy.freshMs)
+        return {ProxyState::Stale, "Kết quả kiểm tra đã cũ, đang chờ kiểm tra lại."};
+    return {ProxyState::Usable, "Đã kiểm tra đạt."};
+}
+
+void applyCheck(ProxyRecord &r, const ProxyCheck &check, const ProxyPolicy &policy, Tick at) {
+    r.due = false;
+    r.checkedAt = at;
+    r.ms = check.ms;
+    r.error = check.ok ? "" : check.error;
+    if (check.refused)
+        return;
+    ++r.total;
+    if (check.ok) {
+        ++r.passed;
+        ++r.wins;
+        r.failures = 0;
+        r.verifiedAt = at;
+        if (r.quarantined && r.wins >= policy.recoveryWins)
+            r.quarantined = false;
+        return;
+    }
+    ++r.failures;
+    r.wins = 0;
+    if (r.failures >= policy.quarantineAfter)
+        r.quarantined = true;
+}
+
+void applyTrafficFailure(ProxyRecord &r, int threshold, Tick cooldownMs, Tick at) {
+    r.due = true;
+    if (++r.trafficFailures < threshold)
+        return;
+    r.trafficFailures = 0;
+    r.cooldownUntil = at + cooldownMs;
+    r.verifiedAt = 0; // the old proof no longer holds
+}
+
+void applyTrafficSuccess(ProxyRecord &r) { r.trafficFailures = 0; }
+
+void allowProxy(ProxyRecord &r) {
+    r.allowed = true;
+    r.blocked = false;
+    r.quarantined = false;
+    r.failures = 0;
+    r.cooldownUntil = 0;
+    r.due = true;
+}
+
+void blockProxy(ProxyRecord &r) {
+    r.blocked = true;
+    r.allowed = false;
+    r.due = false;
+}
+} // namespace anydrip

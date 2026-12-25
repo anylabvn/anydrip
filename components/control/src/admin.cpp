@@ -1,139 +1,175 @@
-#include "anydrip/control/admin.hpp"
+#include "context.hpp"
+#include "anydrip/storage/settings_store.hpp"
 
 namespace anydrip {
-Admin::Admin(Database &db, Options opt, asio::io_context &ctx, Gateway &g)
-    : db(db), opt(opt), cfg(validated(db.get("config"))), health(db.get("health")), pool(db, opt),
-      io(ctx), gateway(g) {}
-void Admin::post(std::function<void()> job) {
-    pool.post(std::move(job));
+namespace {
+constexpr std::size_t secretBytes = 32; // 256-bit credential of the loopback relay
+
+std::string relayCredential(Database &db) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    auto stored = str(db.get("proxyRelayCredential"), "value");
+    if (stored.size() == 2 * secretBytes && stored.find_first_not_of(hex) == std::string::npos)
+        return stored;
+    std::random_device random; // platform entropy, never an expanded PRNG seed
+    std::uniform_int_distribution<int> byte(0, 255);
+    stored.clear();
+    for (std::size_t i = 0; i < secretBytes; ++i) {
+        const int value = byte(random);
+        stored += hex[value >> 4];
+        stored += hex[value & 15];
+    }
+    db.put("proxyRelayCredential", {{"value", stored}});
+    return stored;
 }
-void Admin::log(std::string area, std::string event, J meta) {
-    pool.log(std::move(area), std::move(event), std::move(meta));
+} // namespace
+
+ControlContext::ControlContext(Database &store, Options options, asio::io_context &context, Gateway &relayed,
+                               SettingsPtr initial)
+    : db(store), opt(std::move(options)), io(context), gateway(relayed), settings(std::move(initial)),
+      relaySecret(relayCredential(store)) {
+    ioSettings = settings;
+    auto poster = [this](std::function<void()> job) { post(std::move(job)); };
+    auto logger = [this](std::string area, std::string event, J meta) { log(area, event, std::move(meta)); };
+    supply = std::make_unique<Supply>(db, opt.sources, SupplyHooks{poster, logger, [this] {
+        if (reconciler)
+            reconciler->trigger();
+    }});
+    supply->configure(SupplyConfig::from(*settings, opt.probe));
+    reconciler = std::make_unique<Reconciler>(db, *supply, "http://127.0.0.1:" + std::to_string(opt.admin) + "/bridge",
+                                              ReconcilerHooks{poster, logger, [this](std::string member, std::string header) {
+                                                  probeMember(*this, std::move(member), std::move(header));
+                                              }});
+    reconciler->configure(ReconcilerConfig::from(*settings, opt.router));
+    watch = std::make_unique<RouterWatch>(opt.router, views, *supply, poster);
+    watch->configure(*settings);
+    migrateProfiles(*this);
 }
-void Admin::join() {
-    managerWorker.join();
-    providers.join();
-    pool.join();
+
+void ControlContext::post(std::function<void()> job) {
+    asio::post(control, [this, job = std::move(job), flag = alive] {
+        if (!*flag)
+            return;
+        try {
+            job();
+        } catch (const std::exception &error) {
+            std::cerr << "Background operation failed: " << error.what() << '\n';
+        }
+    });
 }
+
+void ControlContext::log(const std::string &area, const std::string &event, J meta) {
+    meta["area"] = area;
+    meta["event"] = event;
+    if (!meta.contains("level"))
+        meta["level"] = "info";
+    db.event(std::move(meta));
+}
+
+void ControlContext::applySettings(SettingsPtr next) {
+    saveSettings(db, *next);
+    settings = next;
+    supply->configure(SupplyConfig::from(*next, opt.probe));
+    reconciler->configure(ReconcilerConfig::from(*next, opt.router));
+    watch->configure(*next);
+    asio::post(io, [this, next, flag = alive] {
+        if (!*flag)
+            return;
+        ioSettings = next;
+        gateway.configure(next);
+        if (!relayStopped)
+            relay->configure(next);
+        if (settingsListener)
+            settingsListener(next);
+    });
+}
+
+Admin::Admin(Database &db, Options options, asio::io_context &io, Gateway &gateway, SettingsPtr settings)
+    : context(std::make_unique<ControlContext>(db, std::move(options), io, gateway, settings)) {
+    auto *c = context.get();
+    ProxyRelay::Hooks hooks;
+    hooks.event = [c, flag = c->alive](J event) {
+        if (*flag && !c->relayStopped)
+            relayEvent(*c, std::move(event));
+    };
+    hooks.span = [c, flag = c->alive](J span) {
+        if (!*flag)
+            return;
+        span["area"] = "trace";
+        span["level"] = str(span, "status") == "error" ? "error" : "info";
+        // Never write the database on the IO thread: a busy or full disk throws.
+        c->post([c, span = std::move(span)] { c->db.event(span); });
+    };
+    c->relay = std::make_unique<ProxyRelay>(
+        io, c->opt.maxConnections, settings,
+        [c, flag = c->alive](std::string authorization, std::string authority, LeaseReady ready) {
+            if (!*flag || c->relayStopped) {
+                RouteLease refused;
+                refused.denied = "shutdown";
+                ready(std::move(refused));
+                return;
+            }
+            resolveRoute(*c, std::move(authorization), std::move(authority), std::move(ready));
+        },
+        std::move(hooks));
+    gateway.setUsableProbe([usable = c->usableProxies] { return usable->load(); });
+}
+
+Admin::~Admin() {
+    stopRelay();
+    join();
+}
+
+void Admin::onSettings(std::function<void(SettingsPtr)> listener) {
+    context->settingsListener = std::move(listener);
+}
+
+void Admin::post(std::function<void()> job) { context->post(std::move(job)); }
+
 void Admin::pulse() {
     if (stopping)
         return;
-    const int interval = cfg["providerSec"];
-    if (interval && now() >= nextHealth) {
-        nextHealth = now() + interval * 1000LL;
-        testProviders();
-    }
-    pool.pulse();
+    auto &c = *context;
+    c.supply->pulse();
+    c.reconciler->pulse();
+    c.watch->pulse();
+    c.usableProxies->store(c.supply->usableCount());
+    const auto at = now();
+    std::erase_if(c.leases, [&](const auto &lease) { return lease.second.expires <= at; });
 }
 
-J Admin::summary() {
-    J result = pool.summary();
-    result.update(J{{"config", cfg},
-                    {"presets", db.all("preset:")},
-                    {"templates", db.all("template:")},
-                    {"health", health},
-                    {"watch", db.get("watch", J::array())},
-                    {"process", processUsage()},
-                    {"router", opt.router},
-                    {"listen", opt.listen + ":" + std::to_string(opt.port)}});
-    return result;
-}
-void Admin::action(J q, Done done) {
-    std::string op = str(q, "op"), name = str(q, "name");
-    auto body = q.value("body", J::object());
-    if (op == "summary") {
-        done(summary());
+void Admin::tunnel(Peer client, std::string tail) {
+    asio::error_code ec;
+    const auto remote = client->socket.remote_endpoint(ec);
+    // A browser Origin is never a proxy credential; reject before resolution or dialing.
+    if (context->relayStopped || ec || !remote.address().is_loopback() ||
+        !header(client->headers, "origin").empty()) {
+        client->fail(403, "unauthorized");
         return;
     }
-    if (op == "logs") {
-        done(db.search(q));
-        return;
-    }
-    if (op == "router" || op == "batch") {
-        providersCommand(q, done);
-        return;
-    }
-    if (op == "settings" || op == "apply") {
-        if (op == "apply") {
-            body = db.get("preset:" + name);
-            require(!body.empty(), "Unknown preset");
-        }
-        auto v = validated(body, cfg);
-        db.put("config", v);
-        db.limit = v["logRows"];
-        cfg = v;
-        pool.configure(v);
-        nextHealth = 0;
-        asio::post(io, [this, v] { gateway.configure(v); });
-    } else if (op == "preset" || op == "template") {
-        require(label(name));
-        auto key = op + ":" + name;
-        if (q.value("remove", false))
-            db.erase(key);
-        else if (op == "preset")
-            db.put(key, validated(body, cfg));
-        else {
-            safeConfig(body);
-            require(body.is_object() && body.contains("resource"));
-            db.put(key, body);
-        }
-    } else if (op == "watch") {
-        auto ids = q.at("ids");
-        require(ids.is_array() && ids.size() <= 40);
-        for (auto &id : ids)
-            require(id.is_string() && label(id.get<std::string>()));
-        db.put("watch", ids);
-    } else if (op == "testProviders") {
-        testProviders();
-    } else {
-        pool.command(q, done);
-        return;
-    }
-    log("audit", op, {{"name", tag(name, "")}});
-    done({{"ok", true}});
+    context->relay->serve(std::move(client), std::move(tail));
 }
 
-void Admin::runtime(Peer c, const J &q) {
-    c->expire(155);
-    auto manager = env("ANYDRIP_MANAGER");
-    if (manager.empty()) {
-        c->reply(200, R"({"managed":false})");
-        return;
-    }
-    if (str(q, "action") == "shutdown-gateway" && str(q, "key") == env("ANYDRIP_SHUTDOWN")) {
-        gateway.beginShutdown();
-        c->reply(200, "{}");
-        return;
-    }
-    if (busyManager.exchange(true)) {
-        c->fail(409, "runtime_busy");
-        return;
-    }
-    asio::post(managerWorker, [this, w = std::weak_ptr<Client>(c), manager, body = c->body] {
-        auto res = fetch(manager, 150000, "", "POST", body);
-        auto reply = parse(res.data);
-        std::string extra;
-        if (!reply.is_object())
-            reply = {{"error", "Runtime unavailable"}};
-        if (reply.contains("session")) {
-            std::string cookie = str(reply, "session");
-            reply.erase("session");
-            if (cookie.starts_with("auth_token=") &&
-                cookie.find_first_of("\r\n;") == std::string::npos) {
-                setDashboardSession(cookie);
-                extra = "Set-Cookie: " + cookie + "; HttpOnly; SameSite=Lax; Path=/\r\n";
-            }
-        }
-        auto op = tag(str(parse(body), "action"));
-        if (op != "status")
-            post([this, op, ok = !reply.contains("error")] { log("runtime", op, {{"ok", ok}}); });
-        busyManager = false;
-        asio::post(io, [w, reply, extra] {
-            if (auto c = w.lock())
-                c->reply(200, dump(reply), "application/json", extra);
-        });
-    });
-    return;
+void Admin::beginRelayShutdown() {
+    if (context->relay)
+        context->relay->beginShutdown();
 }
 
+void Admin::stopRelay() {
+    if (context->relayStopped)
+        return;
+    context->relayStopped = true;
+    if (context->relay)
+        context->relay->stop();
+}
+
+void Admin::join() {
+    auto &c = *context;
+    if (!c.alive->exchange(false))
+        return;
+    c.views.stop();
+    c.views.join();
+    c.control.join();
+    c.reconciler->stop();
+    c.supply->stop();
+}
 } // namespace anydrip

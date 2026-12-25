@@ -5,7 +5,7 @@ import hashlib, json, shutil, subprocess, sys, zipfile
 
 root = Path(__file__).resolve().parents[1]
 build = root / (sys.argv[1] if len(sys.argv) > 1 else "out/build")
-dest = root / "dist" / "AnyDrip"
+dest = (Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else root / "dist") / "AnyDrip"
 files = {}
 
 
@@ -70,7 +70,10 @@ subprocess.run(
         node,
         "--input-type=module",
         "-e",
-        "import {archive,pinned,install} from './apps/supervisor/releases.mjs';await archive(process.argv[1],pinned);await install(process.argv[1],pinned)",
+        "import {pinned,install} from './apps/supervisor/releases.mjs';"
+        "import {defaults} from './apps/supervisor/settings.mjs';"
+        "await install(process.argv[1],pinned,{downloadMs:defaults['system.downloadTimeoutSec']*1000,"
+        "unpackMs:defaults['system.unpackTimeoutSec']*1000})",
         str(build / "embedded"),
     ],
     cwd=root,

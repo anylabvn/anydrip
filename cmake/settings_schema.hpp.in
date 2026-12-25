@@ -1,0 +1,5 @@
+#pragma once
+// config/settings.schema.json, embedded so the executable needs no data file.
+namespace bundled {
+inline constexpr char settingsSchema[] = R"anydrip(@SETTINGS_SCHEMA@)anydrip";
+}

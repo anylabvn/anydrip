@@ -1,0 +1,94 @@
+import { h, button } from "../lib/dom.js";
+import { createFacts } from "../lib/facts.js";
+import { pane, link } from "../lib/pane.js";
+import { ago, fullTime, num, span } from "../lib/format.js";
+import { api } from "../lib/api.js";
+import { every } from "../lib/poll.js";
+import { attempt, confirmAction, openDialog } from "../lib/dialog.js";
+import { currentTheme, setTheme, themes } from "../lib/theme.js";
+import { field } from "../lib/form.js";
+import { configHref } from "../shell/routes.js";
+import { settingsPane } from "./shared.js";
+
+const READ_MS = 3000;
+// Starting, updating or restarting waits for running requests and may download a release.
+const LONG_MS = 180000;
+
+// Without its own process manager AnyDrip can neither update 9Router nor restart anything.
+const outside = (item) => item.managed === false && { text: "Không quản lý", tone: "muted" };
+
+export function mount() {
+  let status = null, snapshot = null;
+  const app = createFacts([
+    ["Khởi động lúc", ({ startedAt }) => fullTime(startedAt)], ["Đã chạy", ({ uptimeMs }) => span(uptimeMs)],
+    ["CPU", ({ process }) => (process?.cpu == null ? null : num(process.cpu, 1) + " %")], ["Bộ nhớ", ({ process }) => (process?.ramMiB == null ? null : num(process.ramMiB) + " MiB")],
+  ], "AnyDrip");
+  const router = createFacts([
+    ["Tiến trình", (item) => (item.managed === false ? { text: "Chạy bên ngoài AnyDrip", tone: "muted" } : item.running ? { text: "Đang chạy", tone: "ok" } : { text: "Đã dừng", tone: "error" })],
+    ["Đăng nhập quản trị", () => (snapshot?.router?.authenticated == null ? null : snapshot.router.authenticated ? { text: "Đã đăng nhập", tone: "ok" } : { text: "Chưa đăng nhập", tone: "warn" })],
+    ["Phiên bản", (item) => item.version || snapshot?.router?.version], ["Bản mới nhất", (item) => outside(item) || item.latest || { text: "Chưa kiểm tra", tone: "muted" }], ["Bản trước", (item) => outside(item) || item.previous || { text: "Không có", tone: "muted" }],
+    ["Tìm bản mới", (item) => outside(item) || (item.checked ? { text: ago(new Date(item.checked).getTime()), title: String(item.checked) } : { text: "Chưa lần nào", tone: "muted" })],
+  ], "9Router");
+  const fault = h("p", { class: "reason tone-error", role: "alert", hidden: true });
+  const run = (text, action, done, question, danger = true) => button(text, async (event) => {
+    const control = event.currentTarget;
+    if (question && !(await confirmAction(text, question, text, danger))) return;
+    await attempt(control, () => api("runtime", { action }, LONG_MS), done);
+    read();
+  });
+  const wait = "Yêu cầu đang chạy được chờ xong trước. Trong lúc đó yêu cầu mới phải đợi.";
+  const start = run("Chạy", "start", "9Router đang chạy."), stop = run("Dừng", "stop", "Đã dừng 9Router.", "Mọi yêu cầu sẽ lỗi cho tới khi chạy lại.");
+  const restart = run("Khởi động lại 9Router", "restart", "Đã khởi động lại 9Router.", wait, false), check = run("Tìm bản mới", "check", "Đã kiểm tra bản mới.");
+  const update = run("Cập nhật", "update", "Đã cập nhật 9Router.", "Dữ liệu 9Router được sao lưu trước. " + wait, false);
+  const rollback = run("Về bản trước", "rollback", "Đã về bản trước.", "Dữ liệu 9Router cũng trở về lúc trước khi cập nhật. Thay đổi sau đó sẽ mất.");
+  const restartApp = run("Khởi động lại AnyDrip", "restartGateway", "Đang khởi động lại AnyDrip.", wait, false);
+  const login = button("Đăng nhập", async () => {
+    const first = !!status?.setup;
+    const password = field(first ? "Mật khẩu mới" : "Mật khẩu 9Router", h("input", { type: "password", autocomplete: first ? "new-password" : "current-password" }), first ? "Từ 8 ký tự. AnyDrip dùng mật khẩu này để quản lý 9Router." : "Mật khẩu trang quản trị của 9Router.");
+    await openDialog({ title: first ? "Đặt mật khẩu 9Router" : "Đăng nhập 9Router", submitLabel: first ? "Đặt mật khẩu" : "Đăng nhập", cancelLabel: "Bỏ qua", body: password.root, submit: async () => {
+      if (password.input.value.length < 8) throw Error("Mật khẩu có ít nhất 8 ký tự.");
+      await api("runtime", { action: "connect", password: password.input.value });
+    } });
+    read();
+  });
+  const dashboard = h("a", { class: "button", target: "_blank", rel: "noreferrer", hidden: true }, "Mở trang 9Router");
+  const theme = h("select", { "aria-label": "Màu giao diện", onchange: () => setTheme(theme.value) }, themes.map(([value, text]) => h("option", { value }, text)));
+  theme.value = currentTheme();
+  const settings = settingsPane("system");
+
+  async function read() {
+    try { status = await api("runtime", { action: "status" }); }
+    catch (error) { if (!error.offline) { fault.textContent = "Không đọc được trạng thái 9Router: " + error.message; fault.hidden = false; } return; }
+    router.update(status);
+    fault.hidden = !status.fault;
+    fault.textContent = status.fault || "";
+    const managed = status.managed !== false;
+    start.hidden = !managed || status.running;
+    stop.hidden = restart.hidden = !managed || !status.running;
+    check.hidden = login.hidden = restartApp.hidden = !managed;
+    update.hidden = !status.hasUpdate;
+    rollback.hidden = !managed || !status.previous;
+    login.textContent = status.setup ? "Đặt mật khẩu 9Router" : "Đăng nhập";
+    for (const control of [start, stop, restart, check, update, rollback]) control.disabled = !!status.busy;
+  }
+  const end = every(READ_MS, read);
+  return {
+    title: "Ứng dụng và 9Router",
+    links: [link("Cấu hình hệ thống", configHref("system"))],
+    root: h("div", { class: "hop-page" }, fault,
+      h("div", { class: "columns three grow" },
+        pane("AnyDrip", {}, app.root, h("div", { class: "pane-actions" }, restartApp, h("label", { class: "inline" }, "Màu giao diện", theme))),
+        pane("9Router", {}, router.root, h("div", { class: "pane-actions" }, login, start, stop, restart, check, update, rollback, dashboard)), settings.root)),
+    update(store) {
+      snapshot = store.snapshot;
+      if (snapshot) {
+        app.update(snapshot);
+        const url = snapshot.router?.url || "";
+        dashboard.hidden = !/^https?:\/\//.test(url);
+        if (!dashboard.hidden) dashboard.href = url;
+      }
+      if (status) router.update(status);
+    },
+    destroy() { end(); settings.destroy(); },
+  };
+}

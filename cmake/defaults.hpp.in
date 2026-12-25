@@ -1,6 +1,0 @@
-#pragma once
-// Standalone defaults generated from the same configuration as the portable app.
-namespace bundled {
-inline constexpr char network[] = R"anydrip(@NETWORK_DEFAULTS@)anydrip";
-inline constexpr char gateway[] = R"anydrip(@GATEWAY_DEFAULTS@)anydrip";
-}

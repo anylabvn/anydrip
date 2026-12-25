@@ -3,20 +3,29 @@
 
 namespace anydrip {
 std::string appError(const J &j);
-bool argumentsOK(std::string s);
+bool argumentsOK(const std::string &s);
 bool completeCalls(const J &list);
-std::string validateJson(const std::string &body, std::string path);
-struct Events {
-    std::string line, data, event, error;
-    bool cr = false, first = true, valid = false, terminal = false, meaningful = false;
-    std::map<std::string, std::string> args;
-    std::set<std::string> names, started, finished;
-    std::size_t bytes = 0;
-    void dispatch();
+std::string validateJson(const std::string &body, const std::string &path);
+bool retryable(const std::string &error);
+Tick retryAfter(const std::string &value); // Retry-After header to milliseconds
+
+// Incremental inspector of one server-sent event stream.
+class Events {
+  public:
+    explicit Events(std::size_t byteLimit) : limit(byteLimit) {} // largest single event or argument set
     void feed(std::string_view v);
     std::string finish(bool strict);
-};
-bool retryable(std::string err);
-Tick retryAfter(std::string s);
+    bool valid = false, terminal = false, meaningful = false;
+    std::string error;
 
+  private:
+    std::size_t limit, bytes = 0;
+    std::string line, data, event;
+    bool cr = false, first = true;
+    std::map<std::string, std::string> args;
+    std::set<std::string> names, started, finished;
+    void dispatch();
+    void inspect(const J &j, const std::string &type);
+    void inspectChoices(const J &choices);
+};
 } // namespace anydrip
