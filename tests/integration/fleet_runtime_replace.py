@@ -1,6 +1,7 @@
-"""Acceptance 2 against real 9Router 0.6.5: a dead bound proxy is replaced whole, refusals stall.
+"""Acceptance 2 against real 9Router 0.6.5: a dead proxy replaces its member whole, refusals stall.
 
-Temporary state only, loopback fixtures, own supervisor and own ports.
+The default recovery policy: onRefusal replace (a 429 waits out its window, an auth refusal is
+replaced once), onFailure replace. Loopback fixtures, own supervisor and own ports.
 """
 
 import argparse
@@ -10,9 +11,23 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fleet_lab import FLEET_NAME, Lab, fleet_body, kill_proxy, port_of, router_view
-from fleet_runtime import assert_nine_router, start_fleet
+from fleet_lab import (
+    CLIENT_HEADER, FAST, FLEET_NAME, Lab, fleet_body, kill_proxy, port_of, router_view, wait_until,
+)
+from fleet_runtime import assert_nine_router
 from provider_fixtures import KEY, expect, url
+
+
+def start_replace_fleet(lab):
+    """The default policy: a refused or broken member is replaced whole, a 429 waits its window."""
+    lab.set(dict(FAST, **{"proxy.admission": "trusted-sources", "proxy.checkUrl": url(lab.upstream) + "/health"}))
+    lab.publish(lab.proxies)
+    lab.save_source("lab", trusted=True)
+    fleet = lab.ctl("fleets", action="save",
+                    fleet=fleet_body(lab, count=5, recovery={
+                        "onRefusal": "replace", "onFailure": "replace",
+                        "proxyFailures": 1, "replaceAfterFailures": 1, "rateLimitWaitSec": 30}))["fleet"]
+    return fleet["id"]
 
 
 def assert_members_local(lab, members):
@@ -59,67 +74,78 @@ def replace_after_proxy_death(lab, fleet):
           flush=True)
 
 
-def refusal_stalls(lab, fleet):
+def refusal_stalls(lab, fleet_id):
     """Each refusal on its own member: 9Router keeps a per-connection circuit after a refusal."""
     for index, (status_code, code) in enumerate(((429, "rate_limit"), (401, "auth"))):
-        before = [(m["id"], m["clientId"], m["proxy"]) for m in lab.fleet(fleet["id"])["members"]]
-        recorded = len(lab.fleet(fleet["id"])["replacements"])
+        before = {m["id"]: (m["clientId"], m["proxy"]) for m in lab.fleet(fleet_id)["members"]}
+        recorded = len(lab.fleet(fleet_id)["replacements"])
         key = lab.inference_key()
         # Every member would answer with this refusal, so whichever candidate the bridge
         # picks is the one that stalls; the injection stays for the whole observation window.
-        for row in lab.fleet(fleet["id"])["members"]:
+        for row in lab.fleet(fleet_id)["members"]:
             lab.upstream.identity_status[row["clientId"]] = status_code
         try:
-            body = {"messages": [{"role": "user", "content": f"stall-{status_code}"}]}
-            code_seen, data, _ = lab.chat(key, body)
+            marker = f"stall-{status_code}"
+            code_seen, data, _ = lab.chat(key, {"messages": [{"role": "user", "content": marker}]})
             # A refusal is an upstream answer, never a transport failure: it reaches the client.
             expect(code_seen >= 400, f"{status_code} surfaces as a client error, got {code_seen} {data[:200]!r}")
             print(f"  {status_code} upstream -> client {code_seen}", flush=True)
+            # The bridge serves the refusal from exactly one member, and never rotates identities
+            # to dodge it: the origin POST carries that member's identity.
+            origins = lab.origin_posts(marker)
+            expect(len(origins) == 1, f"one origin POST for {marker}, got {len(origins)}")
+            refused_id = next((mid for mid, (client, _) in before.items()
+                               if origins[0]["headers"].get(CLIENT_HEADER.lower()) == client), None)
+            expect(refused_id is not None, "the origin request carries a member's identity")
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
                 current = lab.fleet(fleet_id)
-                refused = next((m for m in current["members"] if m.get("reasonCode") == code), None)
-                if refused:
+                marked = next((m for m in current["members"]
+                               if m["id"] == refused_id and m.get("reasonCode") == code), None)
+                # An auth refusal replaces its member within a reconcile pass, so the record is
+                # the durable evidence that the refusal was seen and acted on.
+                if marked or (code == "auth" and any(
+                        r["oldId"] == refused_id for r in current["replacements"])):
                     break
-                time.sleep(1)
+                time.sleep(0.5)
             else:
                 raise AssertionError(f"{status_code} produced no {code} reason: {json.dumps(current)[:1200]}")
-            for key, (client, proxy) in before.items():
-                if key == refused["id"]:
+            for mid, (client, proxy) in before.items():
+                if mid == refused_id:
                     continue
-                row = next(m for m in current["members"] if m["id"] == key)
-                expect((row["clientId"], row["proxy"]) == (client, proxy),
+                now = next((m for m in current["members"] if m["id"] == mid), None)
+                expect(now is not None and (now["clientId"], now["proxy"]) == (client, proxy),
                        f"{status_code} leaves every other member untouched")
             if code == "auth":
                 def replaced():
-                    current = lab.fleet(fleet_id)
-                    successor = next((m for m in current["members"]
-                                      if m["replaces"] == refused["id"] and not m.get("standby")), None)
-                    return successor and current["replacements"] and successor
-                successor = wait_until(replaced, "auth refusal replaced", 90)
-                expect(successor["clientId"] != refused["clientId"] and successor["proxy"] != refused["proxy"],
+                    now = lab.fleet(fleet_id)
+                    successor = next((m for m in now["members"]
+                                      if m["replaces"] == refused_id and not m.get("standby")), None)
+                    return successor if (successor and len(now["members"]) == 5) else None
+                successor = wait_until(replaced, "auth refusal replaced whole", 90)
+                expect(successor["clientId"] and successor["clientId"] != before[refused_id][0]
+                       and successor["proxy"] and successor["proxy"] != before[refused_id][1],
                        "an auth refusal is replaced with its own identity and proxy")
-                expect(len(lab.fleet(fleet_id)["members"]) == 5, "the pool keeps its size")
             else:
                 time.sleep(8)  # several reconcile passes
                 current = lab.fleet(fleet_id)
-                expect(not any(r["oldId"] == refused["id"] for r in current["replacements"]),
+                expect(not any(r["oldId"] == refused_id for r in current["replacements"]),
                        "a rate-limited member waits out its window instead of being replaced")
             expect(len(lab.fleet(fleet_id)["replacements"]) >= recorded, "replacements are only ever appended")
         finally:
-            for row in before:
-                lab.upstream.identity_status.pop(row[1], None)
-        lab.ctl("fleets", action="retry", id=fleet["id"])
-        lab.wait_phase(fleet["id"], "ready", ready=5, seconds=120)
+            for client, _ in before.values():
+                lab.upstream.identity_status.pop(client, None)
+        lab.ctl("fleets", action="retry", id=fleet_id)
+        lab.wait_phase(fleet_id, "ready", ready=5, seconds=120)
     print("real 9Router: 401 and 429 stall the fleet with a reason and never rotate", flush=True)
 
 
 def run(exe, node, release):
     with Lab(exe, node, release, proxies=7) as lab:
-        fleet_id = start_fleet(lab)
+        fleet_id = start_replace_fleet(lab)
         fleet = lab.wait_phase(fleet_id, "ready", ready=5)
         assert_members_local(lab, fleet["members"])
-        assert_nine_router(lab, fleet["members"])
+        assert_nine_router(lab, fleet_id)
         # Refusals first: 9Router keeps its own per-connection cooldown after a 429, and a
         # replacement in between would make the next refusal's observation ambiguous.
         refusal_stalls(lab, fleet_id)

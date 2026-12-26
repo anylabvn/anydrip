@@ -67,7 +67,8 @@ def assert_nine_router(lab, fleet_id):
            "the provider is named after the fleet")
     expect(node["prefix"] == FLEET_NAME
            and node["baseUrl"] == f"http://{HOST}:{lab.ports['admin']}/bridge/{fleet_id}/v1",
-           "node points at the fleet's own bridge path")
+           f"node points at the fleet's own bridge path (got prefix={node.get('prefix')!r} "
+           f"baseUrl={node.get('baseUrl')!r}; want admin port {lab.ports['admin']} and fleet {fleet_id})")
     expect(lab.router("/api/combos")["combos"] == [], "no combo is created")
 
 
@@ -164,7 +165,7 @@ def run(exe, node, release, manual=False):
         expect(status["desired"] == 5 and status["phase"] == "ready", "fleet ready with five desired")
         members = status["members"]
         assert_members_local(lab, members)
-        assert_nine_router(lab, members)
+        assert_nine_router(lab, fleet_id)
         key = lab.inference_key()
         verify_round_robin(lab, key, members)
         verify_failover(lab, key, members)
