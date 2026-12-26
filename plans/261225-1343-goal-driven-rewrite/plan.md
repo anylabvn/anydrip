@@ -31,6 +31,9 @@ identity) it picks and holds, then keeps it that way. No manual step chain, no c
 unless a report in `plans/reports/` says otherwise.
 
 ## Acceptance
+Run on real 9Router 0.6.5 (phase 5 evidence: [runtime-261227-0445-real-router-acceptance.md](../reports/runtime-261227-0445-real-router-acceptance.md)):
+acceptance 1 and 2 pass in the shipped form — no combo; one fleet provider whose bridge serves a
+five-member pool.
 1. Creating one fleet {count 5, name X} with 5 usable proxies yields 1 provider registered in real 9Router
    0.6.5, pointed at the output relay; the relay holds 5 members with 5 distinct proxies and 5 distinct
    identities and serves every request through one of them, with one user command and no combo.
