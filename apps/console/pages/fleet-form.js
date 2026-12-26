@@ -11,7 +11,7 @@ import { fleetHref } from "../shell/routes.js";
 // Settings of this group can be overridden per fleet; the override drops the area prefix.
 const OVERRIDE_GROUP = "fleet.recovery";
 const starting = {
-  name: "", enabled: true, count: 5, combo: { name: "", strategy: "round-robin" },
+  name: "", enabled: true, count: 5,
   upstream: { kind: "openai-compatible", apiType: "chat", baseUrl: "", keyEnv: "", models: [] },
   proxy: { mode: "exclusive", protocols: [] }, identity: { clientHeader: "X-AnyDrip-Client-Id", machineHeader: "X-AnyDrip-Machine-Id", userAgent: "" }, recovery: {},
 };
@@ -56,17 +56,16 @@ export function createFleetForm(fleet, onSaved) {
   const protocolRow = h("div", { class: "field" }, h("span", { class: "label" }, "Loại proxy"),
     h("div", { class: "field-input" }, h("div", { class: "checks" }, boxes.map((item) => item.node)), h("small", null, "Không chọn loại nào: theo cấu hình proxy chung.")));
 
-  const main = h("fieldset", null, h("legend", null, "Mục tiêu"),
+  const main = h("fieldset", null, h("legend", null, "Mục tiêu", h("small", null, "Tên nhóm và quy mô pool phục vụ")),
     add("name", "Tên nhóm", text()),
-    add("count", "Số provider", text({ inputmode: "numeric", class: "num short" }), "Mỗi provider là một mục riêng trong 9Router.", integer),
-    add("combo.name", "Tên combo", text(), "Ứng dụng gọi tên này như một mô hình."),
-    add("combo.strategy", "Cách chọn provider", select(options("strategy"))));
-  const upstream = h("fieldset", null, h("legend", null, "Dịch vụ AI"),
+    add("count", "Số provider trong pool", text({ inputmode: "numeric", class: "num short" }), "Nhóm hiện một provider duy nhất trong 9Router; số này là pool phục vụ nó.", integer));
+  const upstream = h("fieldset", null, h("legend", null, "Dịch vụ AI", h("small", null, "Provider mà nhóm này khai báo cho 9Router")),
     add("upstream.kind", "Chuẩn giao tiếp", select([{ value: "openai-compatible", label: "Tương thích OpenAI" }, { value: "anthropic-compatible", label: "Tương thích Anthropic" }])),
     add("upstream.baseUrl", "Địa chỉ API", text({ type: "url", placeholder: "https://" })),
     add("upstream.models", "Mô hình", h("textarea", { rows: 3, spellcheck: "false" }), "Mỗi dòng một tên. Có thể để trống lúc tạo, rồi tải danh sách khi nhóm đã kết nối.", (raw) => raw.split(/[\n,]/).map((line) => line.trim()).filter(Boolean), (list) => (list || []).join("\n")),
-    add("upstream.keyEnv", "Biến môi trường chứa khóa", text({ class: "mono", placeholder: "ANYDRIP_KEY_TEN" }), "Nhập tên biến, không nhập khóa. Thêm _{n} ở cuối nếu mỗi provider có khóa riêng."),
-    add("proxy.mode", "Cách dùng proxy", select(options("proxyMode"))));
+    add("upstream.keyEnv", "Biến môi trường chứa khóa", text({ class: "mono", placeholder: "ANYDRIP_KEY_TEN" }), "Nhập tên biến, không nhập khóa. Thêm _{n} ở cuối nếu mỗi provider có khóa riêng."));
+  const proxy = h("fieldset", null, h("legend", null, "Proxy", h("small", null, "Đường ra internet của từng provider")),
+    add("proxy.mode", "Cách dùng proxy", select(options("proxyMode"))), protocolRow);
 
   const recovery = (draft.schema?.settings || []).filter((spec) => spec.group === OVERRIDE_GROUP).map((spec) => {
     const path = "recovery." + spec.key.slice(spec.key.indexOf(".") + 1), shared = draft.saved(spec.key);
@@ -81,32 +80,36 @@ export function createFleetForm(fleet, onSaved) {
   });
   const more = h("details", { open: Object.keys(value.recovery || {}).length > 0 }, h("summary", null, "Nâng cao"),
     h("div", { class: "form-columns" },
-      h("fieldset", null, h("legend", null, "Kết nối và nhận dạng"), apiType, protocolRow,
+      h("fieldset", null, h("legend", null, "Kết nối và nhận dạng", h("small", null, "Hiếm khi cần đổi")), apiType,
         add("identity.clientHeader", "Tiêu đề chứa mã ứng dụng", text({ class: "mono" }), "Mã riêng, cố định của mỗi provider được gửi trong tiêu đề HTTP này."),
         add("identity.machineHeader", "Tiêu đề chứa mã máy", text({ class: "mono" })),
         add("identity.userAgent", "User-Agent", text({ class: "mono" }), "Để trống: giữ nguyên tên mà 9Router gửi.")),
-      h("fieldset", null, h("legend", null, "Tự phục hồi"), recovery.length ? recovery : h("p", { class: "note" }, "Chưa đọc được cấu hình chung."))));
+      h("fieldset", null, h("legend", null, "Tự phục hồi", h("small", null, "Mặc định theo cấu hình chung")), recovery.length ? recovery : h("p", { class: "note" }, "Chưa đọc được cấu hình chung."))));
 
   const problem = h("p", { class: "form-error", role: "alert", hidden: true });
   const submit = h("button", { type: "submit", class: "primary" }, fleet ? "Lưu" : "Tạo nhóm");
-  const root = h("form", { class: "fleet-form", novalidate: true, onsubmit: save }, h("div", { class: "form-columns" }, main, upstream), more, problem,
+  const root = h("form", { class: "fleet-form", novalidate: true, onsubmit: save }, h("div", { class: "form-columns" }, main, upstream), proxy, more, problem,
     h("div", { class: "form-actions" }, submit, button("Bỏ qua", () => { unfinished.delete(id); location.hash = fleet ? fleetHref(id) : "#fleets"; }),
-      h("span", { class: "note" }, fleet ? "Đổi số lượng chỉ thêm hoặc bớt provider, các provider khác giữ nguyên." : "AnyDrip tự tìm proxy, tạo provider và lập combo sau khi bấm Tạo nhóm.")));
+      h("span", { class: "note" }, fleet ? "Đổi số lượng chỉ thêm hoặc bớt provider, các provider khác giữ nguyên." : "AnyDrip tự tìm proxy và tạo provider sau khi bấm Tạo nhóm.")));
 
   // The server merges a saved fleet into the stored one, so a removed override has to be sent as null.
   function payload() {
     const cleared = Object.keys(original.recovery).filter((key) => !(key in value.recovery)).map((key) => [key, null]);
     return { ...value, recovery: { ...value.recovery, ...Object.fromEntries(cleared) } };
   }
-  const connected = fleet?.members.find((member) => member.connectionId);
-  if (connected) {
-    const models = fields.get("upstream.models");
-    models.input.after(button("Tải danh sách mô hình", async (event) => {
-      const chosen = await pickModels(event.currentTarget, connected.connectionId, value.upstream.models);
-      if (!chosen) return;
-      models.input.value = chosen.join("\n");
-      models.input.dispatchEvent(new Event("input"));
-    }));
+  if (fleet) {
+    api("router", { action: "providers" }).then(({ nodes, connections }) => {
+      const types = new Map(nodes.map((node) => [node.id, node.type]));
+      const connection = connections.find((row) => row.name === fleet.name);
+      if (!connection || types.get(connection.provider) !== "openai-compatible") return;
+      const models = fields.get("upstream.models");
+      models.input.after(button("Tải danh sách mô hình", async (event) => {
+        const chosen = await pickModels(event.currentTarget, connection.id, value.upstream.models);
+        if (!chosen) return;
+        models.input.value = chosen.join("\n");
+        models.input.dispatchEvent(new Event("input"));
+      }));
+    }).catch(() => {});
   }
   function refresh() {
     const openai = value.upstream.kind === "openai-compatible";
@@ -118,7 +121,6 @@ export function createFleetForm(fleet, onSaved) {
     const wrong = {};
     if (!value.name) wrong.name = "Chưa nhập tên nhóm.";
     if (!Number.isInteger(value.count) || value.count < 1) wrong.count = "Cần một số nguyên từ 1 trở lên.";
-    if (!value.combo.name) wrong["combo.name"] = "Chưa nhập tên combo.";
     if (!/^https?:\/\/[^\s/]+/.test(value.upstream.baseUrl)) wrong["upstream.baseUrl"] = "Địa chỉ phải bắt đầu bằng http:// hoặc https://.";
     if (!/^ANYDRIP_KEY_[A-Z0-9_]+(\{n\})?$/.test(value.upstream.keyEnv)) wrong["upstream.keyEnv"] = "Tên biến bắt đầu bằng ANYDRIP_KEY_, chỉ gồm chữ in hoa, số và dấu gạch dưới.";
     for (const spec of draft.schema?.settings.filter((item) => item.group === OVERRIDE_GROUP) || []) {

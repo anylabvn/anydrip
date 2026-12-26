@@ -27,6 +27,18 @@ LAYOUT = """() => {
   return found;
 }"""
 
+# The pages paint the data once the console's own read returns; a fixed wait catches
+# some of them mid-load. Wait for the loading text to disappear instead.
+SETTLE = """() => !document.body.innerText.includes('Đang đọc')"""
+
+
+def settle(page):
+    try:
+        page.wait_for_function(SETTLE, timeout=8000)
+    except Exception:
+        print("STILL LOADING", page.url)
+    page.wait_for_timeout(250)
+
 
 def main():
     out = Path(sys.argv[1])
@@ -45,10 +57,10 @@ def main():
                 page.on("pageerror", lambda error: print("PAGE ERROR", error))
                 for name in names:
                     page.goto(f"{BASE}/#{PAGES[name]}")
-                    page.wait_for_timeout(700)
+                    settle(page)
                     if name == "trace" and scenario != "empty":
                         page.locator(".trace-list tbody tr").nth(5).click()
-                        page.wait_for_timeout(400)
+                        settle(page)
                     if name == "config-search":
                         page.locator(".toolbar input[type=search]").fill("thoi gian cho")
                     for problem in page.evaluate(LAYOUT):

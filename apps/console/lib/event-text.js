@@ -16,7 +16,6 @@ const text = {
   "fleet.request_blocked": "Chặn yêu cầu tới provider chưa sẵn sàng", "fleet.stored_fleet_unreadable": "Không đọc được nhóm đã lưu",
   "router.create_node": "Tạo provider trong 9Router", "router.update_node": "Sửa provider trong 9Router", "router.delete_node": "Xóa provider trong 9Router",
   "router.create_connection": "Tạo kết nối trong 9Router", "router.update_connection": "Sửa kết nối trong 9Router", "router.delete_connection": "Xóa kết nối trong 9Router",
-  "router.create_combo": "Tạo combo", "router.update_combo": "Sửa combo", "router.delete_combo": "Xóa combo", "router.set_strategy": "Đặt cách chọn provider",
   "router.observe_failed": "Không đọc được trạng thái 9Router",
   "supply.proxy_state": "Proxy đổi trạng thái", "supply.proxy_added": "Thêm proxy", "supply.proxy_check": "Yêu cầu kiểm tra proxy",
   "supply.proxy_allow": "Cho phép proxy", "supply.proxy_block": "Chặn proxy", "supply.proxy_remove": "Xóa proxy", "supply.source_fetched": "Tải nguồn proxy",
@@ -43,7 +42,6 @@ export function eventText(row) {
   if (row.source) parts.push(row.source);
   if (row.name && row.area === "system") parts.push(row.name);
   if (typeof row.count === "number") parts.push(num(row.count) + " mục");
-  if (row.combo) parts.push(row.combo);
   if (row.model) parts.push(row.model);
   if (row.target) parts.push(row.target);
   if (row.error) parts.push(lowered(errorText(row.error)));

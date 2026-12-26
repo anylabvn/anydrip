@@ -30,11 +30,14 @@ export function mount() {
     ["Tìm bản mới", (item) => outside(item) || (item.checked ? { text: ago(new Date(item.checked).getTime()), title: String(item.checked) } : { text: "Chưa lần nào", tone: "muted" })],
   ], "9Router");
   const fault = h("p", { class: "reason tone-error", role: "alert", hidden: true });
+  // What the supervisor answered is the new state, so the page shows it before the next poll.
+  const apply = (next) => { if (next && next.managed !== undefined) { status = next; paint(); } };
   const run = (text, action, done, question, danger = true) => button(text, async (event) => {
     const control = event.currentTarget;
     if (question && !(await confirmAction(text, question, text, danger))) return;
-    await attempt(control, () => api("runtime", { action }, LONG_MS), done);
-    read();
+    let answer = null;
+    const worked = await attempt(control, async () => { answer = await api("runtime", { action }, LONG_MS); }, done);
+    if (worked) { apply(answer); read(); }
   });
   const wait = "Yêu cầu đang chạy được chờ xong trước. Trong lúc đó yêu cầu mới phải đợi.";
   const start = run("Chạy", "start", "9Router đang chạy."), stop = run("Dừng", "stop", "Đã dừng 9Router.", "Mọi yêu cầu sẽ lỗi cho tới khi chạy lại.");
@@ -56,9 +59,8 @@ export function mount() {
   theme.value = currentTheme();
   const settings = settingsPane("system");
 
-  async function read() {
-    try { status = await api("runtime", { action: "status" }); }
-    catch (error) { if (!error.offline) { fault.textContent = "Không đọc được trạng thái 9Router: " + error.message; fault.hidden = false; } return; }
+  function paint() {
+    if (!status) return;
     router.update(status);
     fault.hidden = !status.fault;
     fault.textContent = status.fault || "";
@@ -70,6 +72,11 @@ export function mount() {
     rollback.hidden = !managed || !status.previous;
     login.textContent = status.setup ? "Đặt mật khẩu 9Router" : "Đăng nhập";
     for (const control of [start, stop, restart, check, update, rollback]) control.disabled = !!status.busy;
+  }
+  async function read() {
+    try { status = await api("runtime", { action: "status" }); }
+    catch (error) { if (!error.offline) { fault.textContent = "Không đọc được trạng thái 9Router: " + error.message; fault.hidden = false; } return; }
+    paint();
   }
   const end = every(READ_MS, read);
   return {

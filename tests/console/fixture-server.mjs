@@ -21,7 +21,7 @@ function reset(scenario) {
   data = createData(scenario);
   values = defaults();
   presets = [{ name: "ban-dem", values: { "input.maxActive": 2, "input.maxPerSecond": 3 } }];
-  runtime = { managed: true, version: "0.6.5", previous: "0.6.4", latest: "0.6.6", hasUpdate: true, running: true, busy: false, checked: new Date(Date.now() - 36e5).toISOString(), fault: "", setup: scenario === "empty" };
+  runtime = { managed: true, version: "0.6.5", previous: "0.6.4", latest: "0.6.6", running: true, busy: false, fault: "", checked: new Date(Date.now() - 36e5).toISOString(), setup: scenario === "empty" };
   calls = [];
 }
 reset("normal");
@@ -101,6 +101,34 @@ function proxyAction({ action, filter = {}, sort = "", offset = 0, limit = 100, 
   if (key) rows.sort((a, b) => (a[key] > b[key] ? 1 : a[key] < b[key] ? -1 : 0) * sign);
   return { rows: rows.slice(offset, offset + limit), total: rows.length };
 }
+// Mirrors the supervisor: one action at a time, its own state, and a busy answer while it runs.
+function runtimeAction({ action, password }) {
+  const status = () => ({
+    managed: true, version: runtime.version, previous: runtime.previous, latest: runtime.latest,
+    hasUpdate: runtime.version !== runtime.latest && !!runtime.checked, running: runtime.running,
+    busy: runtime.busy, checked: runtime.checked, fault: runtime.fault, setup: runtime.setup,
+  });
+  if (action === "status") return status();
+  if (runtime.busy) throw new Refused("Đang bận, thử lại sau.", undefined, "busy");
+  if (action === "connect") {
+    if (!password || password.length < 8) throw new Refused("Mật khẩu có ít nhất 8 ký tự.", undefined, "invalid");
+    runtime.setup = false;
+    return { session: "fixture", connected: true };
+  }
+  if (!["start", "stop", "restart", "check", "update", "rollback", "restartGateway"].includes(action)) throw new Refused("Không rõ lệnh.", undefined, "invalid");
+  runtime.busy = true;
+  runtime.fault = "";
+  try {
+    if (action === "stop") runtime.running = false;
+    else if (action === "start" || action === "restart") runtime.running = true;
+    else if (action === "check") runtime.checked = new Date().toISOString();
+    else if (action === "update") Object.assign(runtime, { previous: runtime.version, version: runtime.latest, running: true, checked: new Date().toISOString() });
+    else if (action === "rollback") Object.assign(runtime, { version: runtime.previous, previous: runtime.latest, running: true });
+    return status();
+  } finally {
+    runtime.busy = false;
+  }
+}
 const operations = {
   schema: () => schema,
   settings: ({ values: patch = {}, reset: resets = [] }) => (Object.keys(patch).length || resets.length ? writeSettings(patch, resets) : { values }),
@@ -133,11 +161,7 @@ const operations = {
     if (action === "apply") values = { ...defaults(), ...presets.find((item) => item.name === name).values };
     return { presets, values };
   },
-  runtime({ action }) {
-    if (action === "stop") runtime.running = false;
-    if (action === "start") runtime.running = true;
-    return runtime;
-  },
+  runtime: runtimeAction,
   queue({ action }) { if (action === "pause" || action === "resume") data.setPaused(action === "pause"); return { ok: true }; },
 };
 

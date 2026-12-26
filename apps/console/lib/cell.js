@@ -1,5 +1,11 @@
 import { h } from "./dom.js";
-import { NONE } from "./format.js";
+import { NONE, fullTime, until } from "./format.js";
+
+// When the fleet or member tries again: a countdown when scheduled, "cần bạn xử lý" when nothing is scheduled.
+export const retryCell = (at) => (at
+  ? { text: until(at), title: fullTime(at) }
+  : at === null ? { text: "Cần bạn xử lý", tone: "warn", title: "AnyDrip không tự thử lại, cần bạn xử lý." }
+    : { text: "\u00a0", title: "" });
 
 // A cell is null (no data), a string or number, or {text, tone, title, href, mono}.
 // tone: ok | warn | error | info | muted

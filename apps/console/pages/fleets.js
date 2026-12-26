@@ -1,7 +1,7 @@
 import { h, setText } from "../lib/dom.js";
 import { createTable } from "../lib/table.js";
+import { retryCell } from "../lib/cell.js";
 import { pane, link } from "../lib/pane.js";
-import { until } from "../lib/format.js";
 import { badge, label } from "../lib/labels.js";
 import { directory, onDirectory, readDirectory } from "../lib/directory.js";
 import { fleetHref } from "../shell/routes.js";
@@ -19,11 +19,11 @@ export function mount({ route, setTitle }) {
       { id: "name", label: "Nhóm", width: 130, get: (row) => ({ text: row.name, href: fleetHref(row.id) }), sort: (row) => row.name },
       { id: "phase", label: "Trạng thái", width: 124, get: (row) => badge("phase", row.phase), sort: (row) => row.phase },
       { id: "ready", label: "Sẵn sàng", width: 74, num: true, get: (row) => row.ready + " / " + row.desired, sort: (row) => row.ready },
-      { id: "combo", label: "Combo", width: 130, get: (row) => row.combo.name, sort: (row) => row.combo.name },
+      { id: "provider", label: "Provider", width: 130, get: (row) => row.provider.name, sort: (row) => row.provider.name },
       { id: "models", label: "Mô hình", width: 160, get: (row) => row.upstream.models.join(", ") },
       { id: "mode", label: "Cách dùng proxy", width: 190, get: (row) => label("proxyMode", row.proxy.mode) },
-      { id: "reason", label: "Lý do và việc cần làm", min: 220, get: (row) => (row.reason ? reasonText(row.reason) : blank) },
-      { id: "next", label: "Thử lại", width: 92, num: true, get: (row) => (row.nextAttemptAt ? until(row.nextAttemptAt) : blank) },
+      { id: "reason", label: "Lý do và việc cần làm", min: 220, wrap: true, get: (row) => (row.reason ? reasonText(row.reason) : blank) },
+      { id: "next", label: "Thử lại", width: 96, num: true, get: (row) => retryCell(row.nextAttemptAt) },
     ],
   });
   const message = h("p", { class: "empty" });
@@ -53,7 +53,7 @@ export function mount({ route, setTitle }) {
     create.hidden = false;
     view.title = "Nhóm provider";
     setTitle(view.title);
-    list.update(fleets, problem || (fleets ? "Chưa có nhóm nào. Chọn Tạo nhóm, nhập số lượng và combo, AnyDrip làm phần còn lại." : "Đang đọc."));
+    list.update(fleets, problem || (fleets ? "Chưa có nhóm nào. Chọn Tạo nhóm, nhập số lượng, AnyDrip làm phần còn lại." : "Đang đọc."));
     const shown = current || (id ? null : fleets?.[0]);
     list.select(shown?.id);
     detail.root.hidden = !fleets?.length && (!id || editing);

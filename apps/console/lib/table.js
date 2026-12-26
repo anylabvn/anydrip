@@ -7,9 +7,9 @@ function compare(a, b) {
   return typeof a === "number" && typeof b === "number" ? a - b : collator.compare(a, b);
 }
 
-const names = (column, role) => [role, column.wide && "wide-only"].filter(Boolean).join(" ") || null;
+const names = (column, role) => [role, column.wide && "wide-only", column.wrap && "wrap"].filter(Boolean).join(" ") || null;
 
-// columns: {id, label, width, num, wide (only on wide screens), get(row), sort(row), make(row, current), refresh(node, row), title}
+// columns: {id, label, width, num, wide (only on wide screens), wrap (text may take two lines), get(row), sort(row), make(row, current), refresh(node, row), title}
 // make builds a control once per row; current() returns the latest data of that row.
 // onSort switches to server-side ordering.
 export function createTable({ columns, key, label, empty = "Không có dòng nào.", onOpen, sort, onSort, rowClass }) {

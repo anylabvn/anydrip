@@ -1,16 +1,20 @@
 import { h, button, setText } from "../lib/dom.js";
 import { createTable } from "../lib/table.js";
 import { pane, link } from "../lib/pane.js";
+import { retryCell } from "../lib/cell.js";
 import { ago, fold, fullTime, ms, num, until } from "../lib/format.js";
 import { badge, label } from "../lib/labels.js";
 import { proxyAddress, proxyCell } from "../lib/directory.js";
 import { api } from "../lib/api.js";
+import { createMetric } from "../lib/cards.js";
 import { attempt, confirmAction } from "../lib/dialog.js";
 import { configHref, eventsHref, hashFor } from "../shell/routes.js";
 
 const blank = { text: "\u00a0", title: "" };
 export const reasonText = (reason) => [reason?.message, reason?.action].filter(Boolean).join(" ");
-const memberReason = (row) => [row.reason, row.action].filter(Boolean).join(" ");
+// null means no attempt is scheduled: the operator has to clear it. 0 means it is being worked on.
+const waitText = (at) => (at ? "Tự thử lại " + until(at) + "." : at === null ? "Cần bạn xử lý." : "");
+const memberReason = (row) => [row.reason, row.action, row.reason && waitText(row.nextAttemptAt)].filter(Boolean).join(" ");
 const moment = (at) => (at ? { text: ago(at), title: fullTime(at) } : { text: "Chưa lần nào", tone: "muted" });
 
 // What AnyDrip does next with a provider in each state.
@@ -19,7 +23,7 @@ const nextStep = {
   auth: "Đứng yên cho tới khi bạn chọn Thử lại ngay, không bị thay.",
   no_key: "Đứng yên cho tới khi có khóa, không bị thay.",
   replacing: "Khi provider mới chạy được, provider này bị gỡ.",
-  standby: "Vào combo đúng chỗ của provider cũ khi gọi thử đạt.",
+  standby: "Được thử gọi riêng; khi đạt, provider này thay provider cũ.",
   broken: "Đã ngừng dùng, không tự thay.",
 };
 const shortId = (id) => String(id).slice(0, 8);
@@ -44,7 +48,8 @@ function memberTable(onOpen) {
       { id: "state", label: "Trạng thái", width: 124, get: (row) => badge("member", row.state), sort: (row) => label("member", row.state) },
       { id: "replaces", label: "Thay cho", width: 76, get: (row) => (row.replaces ? eventsOf(row.replaces) : blank), sort: (row) => row.replaces },
       { id: "proxy", label: "Proxy", width: 146, get: (row) => (row.proxy ? proxyCell(row.proxy) : { text: "Chưa có", tone: "muted" }), sort: (row) => row.proxy },
-      { id: "reason", label: "Lý do và việc cần làm", min: 200, get: (row) => (row.reason ? memberReason(row) : blank) },
+      { id: "reason", label: "Lý do và việc cần làm", min: 200, wrap: true, get: (row) => (row.reason ? memberReason(row) : blank) },
+      { id: "next", label: "Thử lại", width: 96, num: true, get: (row) => retryCell(row.nextAttemptAt) },
       { id: "requests", label: "Yêu cầu", width: 64, num: true, get: (row) => num(row.requests), sort: (row) => row.requests },
       { id: "failures", label: "Lỗi", width: 42, num: true, get: (row) => ({ text: num(row.failures), tone: row.failures ? "error" : null }), sort: (row) => row.failures },
       { id: "p95", wide: true, label: "p95", width: 70, num: true, get: (row) => ms(row.p95Ms), sort: (row) => row.p95Ms },
@@ -67,7 +72,7 @@ function createInspector() {
       root.hidden = !row;
       if (!row) return;
       setText(name, row.name + ":");
-      setText(why, [row.reason || label("member", row.state) + ".", row.action, nextStep[row.state]].filter(Boolean).join(" "));
+      setText(why, [row.reason || label("member", row.state) + ".", row.action, row.reason && waitText(row.nextAttemptAt), nextStep[row.state]].filter(Boolean).join(" "));
       setText(client, row.clientId);
       setText(machine, row.machineId);
       setText(created, "tạo lúc " + fullTime(row.createdAt) + ", chạy tốt lúc " + (fullTime(row.lastOkAt) || "chưa lần nào") + ", p95 " + (ms(row.p95Ms) || "chưa có") + (row.replaces ? ", thay cho " + shortId(row.replaces) : "") + ".");
@@ -91,18 +96,23 @@ function replacementTable(nameOf) {
 export function createDetail(read, message) {
   let fleet = null;
   const run = async (event, action, done) => { await attempt(event.currentTarget, () => api("fleets", { action, id: fleet.id }), done); read(); };
-  const title = h("h2"), state = h("b"), reason = h("p", { class: "reason" }), progress = h("p", { class: "note" });
+  const title = h("h2"), state = h("b"), reason = h("p", { class: "reason" });
   const pause = button("Tạm dừng", (event) => run(event, fleet.enabled ? "pause" : "resume", fleet.enabled ? "Đã tạm dừng nhóm." : "Nhóm chạy tiếp."));
   const retry = button("Thử lại ngay", (event) => run(event, "retry", "Đang thử lại."), { title: "Bỏ thời gian chờ và lỗi cũ, làm lại từ đầu" });
   const edit = link("Sửa", "#fleets");
   edit.className = "button";
   const remove = button("Xóa", async () => {
-    const agreed = await confirmAction("Xóa nhóm " + fleet.name, "Xóa " + num(fleet.members.length) + " provider và combo " + fleet.combo.name + " khỏi 9Router. Proxy được trả về danh sách chung.", "Xóa nhóm");
+    const agreed = await confirmAction("Xóa nhóm " + fleet.name, "Gỡ provider của nhóm khỏi 9Router và trả số proxy này về danh sách chung.", "Xóa nhóm");
     if (!agreed || !(await attempt(remove, () => api("fleets", { action: "remove", id: fleet.id }), "Đã xóa nhóm."))) return;
     location.hash = "#fleets";
     read();
   });
   let chosen = "";
+  const phaseCard = createMetric("Trạng thái");
+  const readyCard = createMetric("Sẵn sàng");
+  const proxyCard = createMetric("Proxy");
+  const routerCard = createMetric("Provider trong 9Router");
+  const statCards = h("div", { class: "stat-cards" }, phaseCard.node, readyCard.node, proxyCard.node, routerCard.node);
   const members = memberTable((row) => { chosen = row.id; showMembers(); });
   members.root.addEventListener("focusin", (event) => {
     const id = event.target.closest("tr[data-key]")?.dataset.key;
@@ -115,7 +125,7 @@ export function createDetail(read, message) {
   const only = h("input", { type: "checkbox", onchange: () => showMembers() });
   const facts = h("p", { class: "note" });
   const content = h("div", { class: "fleet-detail" },
-    h("header", null, title, state, h("div", { class: "pane-tools" }, retry, pause, edit, remove)), reason, progress, facts,
+    h("header", null, title, state, h("div", { class: "pane-tools" }, retry, pause, edit, remove)), reason, facts, statCards,
     h("div", { class: "toolbar" }, search, h("label", { class: "check" }, only, "Chỉ provider chưa sẵn sàng"), h("span", { class: "spacer" }), link("Cấu hình chung cho nhóm", configHref("fleet"))), members.root, inspector.root, history);
   const root = h("section", { class: "pane grow", "aria-label": "Chi tiết nhóm" }, message, content);
   function showMembers() {
@@ -139,12 +149,15 @@ export function createDetail(read, message) {
       setText(title, next.name);
       setText(state, phase.text);
       state.className = "tone-" + phase.tone;
-      setText(reason, [reasonText(next.reason), next.nextAttemptAt ? "Tự thử lại " + until(next.nextAttemptAt) + "." : ""].filter(Boolean).join(" "));
+      setText(reason, [reasonText(next.reason), next.reason && waitText(next.nextAttemptAt)].filter(Boolean).join(" "));
       reason.hidden = !reason.textContent;
       const direct = next.proxy.mode === "direct";
-      setText(progress, ["Có proxy " + (direct ? "không cần" : counted.filter((row) => row.proxy).length + " / " + next.desired),
-        "đã tạo trong 9Router " + counted.filter((row) => row.connectionId).length + " / " + next.desired, "sẵn sàng " + next.ready + " / " + next.desired].join(", ") + ".");
-      setText(facts, "Combo " + next.combo.name + " (" + label("strategy", next.combo.strategy).toLowerCase() + "), tới " + next.upstream.baseUrl + ", " + (next.upstream.models.length ? "mô hình " + next.upstream.models.join(", ") : "chưa chọn mô hình") + ". " + label("proxyMode", next.proxy.mode) + ".");
+      const withProxy = counted.filter((row) => row.proxy).length;
+      phaseCard.set(phase.text, next.enabled ? "" : "nhóm đang tạm dừng", phase.tone);
+      readyCard.set(next.ready + " / " + next.desired, next.ready < next.desired ? "đang gấp" : "đủ theo thiết kế", next.ready < next.desired ? "warn" : "ok");
+      proxyCard.set(direct ? "Không cần" : withProxy + " / " + next.desired, direct ? "chế độ không proxy" : "", withProxy < next.desired && !direct ? "warn" : "ok");
+      routerCard.set(next.provider.registered ? "Đã tạo" : "Chưa tạo", "", next.provider.registered ? "ok" : "warn");
+      setText(facts, "Provider " + next.provider.name + " tới " + next.provider.baseUrl + ", " + (next.upstream.models.length ? "mô hình " + next.upstream.models.join(", ") : "chưa chọn mô hình") + ". " + label("proxyMode", next.proxy.mode) + ".");
       pause.textContent = next.enabled ? "Tạm dừng" : "Chạy tiếp";
       for (const control of [pause, retry, remove]) control.disabled = next.removing;
       if (!next.enabled) retry.disabled = true;

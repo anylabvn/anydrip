@@ -1,7 +1,11 @@
 .address { display: flex; align-items: center; gap: 6px; }
 .address code { color: var(--ink); }
-.overview > .pane:first-child { max-height: 178px; }
+.overview > .hero, .hop-page > .hero { border-bottom: 1px solid var(--line); }
+.overview > .hero > .cards, .hop-page > .hero > .cards { padding-bottom: 10px; }
+.overview > .problems { max-height: 178px; }
 .overview > .pane.quiet table { display: none; }
+.card-metric.tone-warn .v { color: var(--warn); }
+.card-metric.tone-error .v { color: var(--error); }
 .overview > .pane + .pane { border-top: 1px solid var(--line); }
 .overview > .split { min-height: 330px; }
 .overview-charts { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(104px, 1fr); border: 0; }
@@ -14,34 +18,41 @@
 .columns.low { height: 170px; border-top: 1px solid var(--line); border-bottom: 0; }
 .columns.low > .pane, .columns.grow > .pane { overflow: hidden; }
 
-.param-table { table-layout: fixed; }
-.param-table thead th:nth-child(1) { width: 22px; }
-.param-table thead th:nth-child(2) { width: 228px; }
-.param-table thead th:nth-child(3) { width: 92px; }
-.param-table thead th:nth-child(4) { width: 136px; }
-.param-table thead th:nth-child(5) { width: 66px; }
-.params { flex: 1 1 0 !important; min-height: 0; overflow: auto; outline: none; }
-.param-table tbody th { font-weight: 400; }
-.param-table .group th { position: sticky; top: var(--row); z-index: 1; height: 26px; background: var(--panel); font-weight: 600; }
-.param-table .group small { margin-left: 12px; font-weight: 400; }
-.param-table tbody { scroll-margin-top: var(--row); }
-.param-table tr { scroll-margin-top: 56px; }
-.param-table td.editor { padding: 1px 6px; }
-.param-table td.editor > input, .param-table td.editor > select { width: 100%; }
-.param-table td, .param-table tbody th { padding-left: 8px; padding-right: 8px; }
-.param-table td.editor input:not([type="checkbox"]), .param-table td.editor select, .param-table td.editor button { height: 21px; }
-.param-table td.default, .param-table td.unit, .param-table td.about { color: var(--muted); }
-.param-table td.about { white-space: normal; line-height: 1.3; padding-top: 3px; padding-bottom: 3px; }
-.param-table .row-actions { float: right; margin-left: 10px; }
-.param-table .row-actions button { height: 19px; }
-.param-table .unit b, .param-table .about b { color: var(--ink); font-weight: 500; }
-.param-table .more { height: 18px; margin-left: 12px; font-weight: 400; }
-.param-table .mark { padding: 0 0 0 10px !important; color: var(--muted); }
-.param-table tr.edited .mark { color: var(--warn); }
-.param-table tr.edited { background: var(--edited); }
-.param-table tr.invalid { background: var(--error-bg); }
-.param-table tr.current th { font-weight: 600; }
-.param-table .checks { gap: 0 8px; }
+.params { flex: 1 1 0 !important; min-height: 0; overflow: auto; outline: none; scroll-padding-top: 28px; }
+.param-groups { display: flex; flex-direction: column; }
+.param-groups > .group + .group { border-top: 1px solid var(--line); }
+.param-groups > .group h3 { position: sticky; top: 0; z-index: 1; display: flex; align-items: baseline; gap: 10px; min-height: 24px; margin: 0; padding: 4px 12px 2px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: var(--small); font-weight: 600; }
+.param-groups > .group h3 > span { flex: none; }
+.param-groups > .group h3 small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
+.param-groups > .group .reveal { flex: none; height: 18px; font-weight: 400; }
+.param-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 20px; padding: 2px 12px 6px; }
+.param { min-width: 0; border-bottom: 1px solid var(--line); scroll-margin-top: 60px; }
+.param:last-child { border-bottom: 0; }
+.param .line { display: grid; grid-template-columns: 10px minmax(96px, 1.15fr) minmax(88px, 0.85fr) 16px; align-items: center; gap: 2px 6px; min-height: 25px; }
+.param .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--small); cursor: text; }
+.param .editor { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.param .editor > input:not([type="checkbox"]), .param .editor > select, .param .editor > button, .param .editor > textarea { flex: 1 1 0; min-width: 0; height: 21px; }
+.param .editor .checks { flex-wrap: nowrap; gap: 0 8px; overflow: hidden; }
+.param .unit { overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: var(--small); white-space: nowrap; }
+.param .unit b { color: var(--ink); font-weight: 500; }
+.param .meta { display: flex; align-items: flex-start; gap: 8px; padding: 0 0 2px 16px; font-size: var(--small); }
+.param .about { flex: 1; min-width: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; line-height: 1.3; color: var(--muted); }
+.param .about b { color: var(--ink); font-weight: 500; }
+.param .more { padding: 0 0 6px 16px; font-size: var(--small); color: var(--muted); }
+.param .more p + p { margin-top: 3px; }
+.param .more b { color: var(--ink); font-weight: 500; }
+.param .more code { margin-left: 8px; }
+.param .row-actions { flex: none; gap: 4px; }
+.param .row-actions button { height: 18px; }
+.param .expand { width: 16px; height: 17px; padding: 0; border-radius: 2px; color: var(--muted); opacity: 0.35; }
+.param:hover .expand, .param:focus-within .expand, .param .expand[aria-expanded="true"] { opacity: 1; }
+.param .expand[aria-expanded="true"] { background: var(--selected); color: var(--ink); }
+.param .field-error { padding-left: 16px; }
+.param .mark { color: var(--muted); font-size: 10px; line-height: 1; text-align: center; }
+.param.edited .mark { color: var(--warn); }
+.param.edited { background: var(--edited); }
+.param.invalid { background: var(--error-bg); }
+.param.current .name { font-weight: 600; }
 .param-help { min-height: 46px; max-height: 92px; overflow: auto; padding: 5px 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: var(--small); }
 .param-help code { margin-left: 8px; color: var(--muted); }
 .save-bar { display: flex; align-items: center; gap: 8px; padding: 5px 12px; border-top: 1px solid var(--line); font-size: var(--small); color: var(--muted); }
@@ -95,8 +106,7 @@ summary { padding: 8px 0 4px; font-size: var(--small); font-weight: 600; cursor:
 .inline { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; font-size: var(--small); color: var(--muted); }
 
 @media (max-width: 1180px) {
-  .param-table thead th:nth-child(2) { width: 200px; }
-  .param-table thead th:nth-child(5) { width: 66px; }
+  .param-columns { grid-template-columns: minmax(0, 1fr); }
   .trace-page { grid-template-columns: 250px minmax(0, 1fr); }
   .form-columns { gap: 0 20px; }
   .field { grid-template-columns: 130px minmax(0, 1fr); }
@@ -113,3 +123,26 @@ tr.replaced td { border-bottom-color: transparent; }
 tr.successor td:first-child { padding-left: 14px; }
 tr.replaced td:first-child, tr.successor td:first-child { box-shadow: inset 3px 0 0 var(--info); }
 .member-help code { user-select: all; overflow-wrap: anywhere; }
+
+/* Chip navigation inside a long config page: one chip per group, jumps to the anchor. */
+.chipnav { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; background: var(--bg); border-bottom: 1px solid var(--line); }
+.chipnav button { display: inline-flex; align-items: center; height: 22px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: 11px; background: var(--panel); color: var(--muted); font-size: var(--small); white-space: nowrap; cursor: pointer; }
+.chipnav button:hover { background: var(--selected); color: var(--ink); }
+.chipnav button.custom { border-color: var(--warn); color: var(--ink); }
+.chipnav button.custom::after { content: "●"; margin-left: 6px; color: var(--warn); font-size: 9px; }
+.config .group-card { margin: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; scroll-margin-top: 46px; }
+.config .group-card > header { display: flex; align-items: baseline; gap: 10px; padding: 9px 14px 7px; border-bottom: 1px solid var(--line); background: var(--raised); }
+.config .group-card > header h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.config .group-card > header small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-weight: 400; }
+.config .group-card .reveal { flex: none; height: 20px; }
+.config .group-card .param-columns { padding: 4px 14px 8px; }
+.config .param { border-bottom-color: var(--line); }
+.config .param:last-child { border-bottom: 0; }
+.config .save-bar { position: sticky; bottom: 0; background: var(--bg); }
+
+/* Fleet form sections read as cards, matching the configuration page. */
+.fleet-form fieldset { margin: 0 0 14px; padding: 2px 16px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.fleet-form legend { padding: 10px 0 4px; font-size: 13px; }
+.fleet-form legend small { margin-left: 10px; color: var(--muted); font-weight: 400; }
+.fleet-form .field { padding: 4px 0; }
+.fleet-form details.fieldset-card summary { padding: 10px 0 6px; font-size: 13px; }

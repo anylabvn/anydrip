@@ -5,6 +5,7 @@ import { pane, link } from "../lib/pane.js";
 import { directory, proxyAddress, proxyCell } from "../lib/directory.js";
 import { ago, bytes, fullTime, ms, num, ofLimit, ratio, until } from "../lib/format.js";
 import { badge, errorText } from "../lib/labels.js";
+import { createPill, createMetric } from "../lib/cards.js";
 import { configHref, fleetHref } from "../shell/routes.js";
 import { chartGroup, errorsPane, settingsPane } from "./shared.js";
 
@@ -14,7 +15,37 @@ const member = (row) => {
 };
 const failed = (value) => ({ text: num(value), tone: value ? "error" : null });
 
+// The at-a-glance row: both halves of the output relay and their live numbers.
+function createHero() {
+  const httpPill = createPill("Relay ra: HTTP");
+  const tunnelPill = createPill("Mở kết nối qua proxy");
+  const active = createMetric("Đang chạy", "#output");
+  const sent = createMetric("Đã gửi", "#output");
+  const errors = createMetric("Lỗi gửi", "#output");
+  const latency = createMetric("p50 / p95", "#requests");
+  const opened = createMetric("Mở được", "#output");
+  const warm = createMetric("Mở sẵn", "#output");
+  const cards = [active, sent, errors, latency, opened, warm];
+  return {
+    root: h("div", { class: "hero" },
+      h("div", { class: "pills" }, httpPill.node, tunnelPill.node),
+      h("div", { class: "cards" }, cards.map((card) => card.node))),
+    update({ http, tunnel }) {
+      httpPill.set(http && { text: num(http.totals?.failed) ? num(http.totals.failed) + " lỗi" : "đang chạy", tone: http.totals?.failed ? "error" : "ok" });
+      tunnelPill.set(tunnel && { text: num(tunnel.totals?.failed) ? num(tunnel.totals.failed) + " hỏng" : "nối tốt", tone: tunnel.totals?.failed ? "error" : "ok" });
+      active.set(ofLimit(http?.active, http?.limit), "", "ok");
+      sent.set(num(http?.totals?.attempts), "", "ok");
+      const failedCount = http?.totals?.failed || 0;
+      errors.set(num(failedCount), http?.totals?.attempts ? ratio(failedCount, http.totals.attempts) : "", failedCount ? "error" : "ok");
+      latency.set(http?.latency ? ms(http.latency.p50Ms) + " / " + ms(http.latency.p95Ms) : "—", "", "ok");
+      opened.set(num(tunnel?.totals?.opened), tunnel?.totals?.requests ? ratio(tunnel.totals.opened, tunnel.totals.requests) + " lượt yêu cầu" : "", "ok");
+      warm.set(tunnel?.warm ? num(tunnel.warm.ready) + " / " + num(tunnel.warm.target) : "—", tunnel?.warm ? "đang mở " + num(tunnel.warm.pending) : "", tunnel?.warm && tunnel.warm.ready < tunnel.warm.target ? "warn" : "ok");
+    },
+  };
+}
+
 export function mount() {
+  const hero = createHero();
   const tunnel = createFacts([
     ["Đang mở", (item) => ofLimit(item.active, item.limit)],
     ["9Router yêu cầu", (item) => num(item.totals?.requests)],
@@ -24,14 +55,6 @@ export function mount() {
     ["Mở sẵn", (item) => num(item.warm?.ready), (item) => item.warm && "cần " + num(item.warm.target) + ", đang mở " + num(item.warm.pending)],
   ], "Kết nối qua proxy");
   const setup = createFacts(latencyRows((item) => item.setup, ms), "Thời gian mở kết nối");
-  const http = createFacts([
-    ["Đang chạy", (item) => ofLimit(item.active, item.limit)],
-    ["Đã gửi", (item) => num(item.totals?.attempts)],
-    ["Lỗi", (item) => failed(item.totals?.failed), (item) => ratio(item.totals?.failed, item.totals?.attempts)],
-    ["Bị từ chối", (item) => num(item.totals?.rejected)],
-    ["Đã hủy", (item) => num(item.totals?.cancelled)],
-    ["p50 / p95", (item) => (item.latency ? ms(item.latency.p50Ms) + " / " + ms(item.latency.p95Ms) : null)],
-  ], "HTTP tới dịch vụ AI");
   const routes = createTable({
     key: (row) => row.target + "|" + row.proxy, label: "Đường ra", empty: "Chưa có đường ra nào được dùng.", sort: { id: "active", dir: "desc" },
     columns: [
@@ -65,14 +88,15 @@ export function mount() {
     title: "Relay đầu ra",
     links: [link("Cấu hình đầu ra", configHref("output"))],
     root: h("div", { class: "hop-page" },
-      h("div", { class: "columns three" }, pane("Kết nối qua proxy", {}, tunnel.root), pane("Thời gian mở kết nối", {}, setup.root), pane("HTTP tới dịch vụ AI", {}, http.root)),
+      hero.root,
+      h("div", { class: "columns two" }, pane("Kết nối qua proxy", {}, tunnel.root), pane("Thời gian mở kết nối", {}, setup.root)),
       charts.root, pane("Đường ra", { links: [link("Danh sách proxy", "#inventory")], className: "grow" }, routes.root),
       h("div", { class: "columns two low" }, errors.root, settings.root)),
     update({ snapshot }) {
       const output = snapshot?.output;
       if (!output) return;
+      hero.update(output);
       if (output.tunnel) { tunnel.update(output.tunnel); setup.update(output.tunnel); routes.update(output.tunnel.routes); }
-      if (output.http) http.update(output.http);
       errors.update(allErrors(output));
       charts.update(snapshot.series);
     },

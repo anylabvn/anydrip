@@ -11,12 +11,14 @@ function canonical(value) {
   return JSON.stringify(value);
 }
 
+// A bound is exact, with the unit people think in next to it when the number is large.
+const bound = (spec, value) => number(spec, value) + (spec.unit ? " " + spec.unit : "") + (readable(value, spec.unit) ? " (" + readable(value, spec.unit) + ")" : "");
+
 export function rangeText(spec) {
   if (spec.min == null && spec.max == null) return "";
-  const unit = spec.unit ? " " + spec.unit : "";
-  if (spec.max == null) return "từ " + number(spec, spec.min) + unit;
-  if (spec.min == null) return "đến " + number(spec, spec.max) + unit;
-  return number(spec, spec.min) + " đến " + number(spec, spec.max) + unit;
+  if (spec.max == null) return "từ " + bound(spec, spec.min);
+  if (spec.min == null) return "đến " + bound(spec, spec.max);
+  return bound(spec, spec.min) + " đến " + bound(spec, spec.max);
 }
 
 // Returns a sentence when the value does not fit its schema entry, otherwise "".

@@ -4,7 +4,7 @@ import { every } from "./poll.js";
 // Fleets with their members, shared by every page that has to turn an id or address into a member name.
 const READ_MS = 2000;
 const listeners = new Set();
-export const directory = { fleets: null, problem: "", members: new Map(), byProxy: new Map(), byConnection: new Map() };
+export const directory = { fleets: null, problem: "", members: new Map(), byProxy: new Map(), byName: new Map() };
 
 export const onDirectory = (listener) => { listeners.add(listener); return () => listeners.delete(listener); };
 
@@ -17,12 +17,14 @@ export async function readDirectory() {
     for (const listener of listeners) listener();
     return;
   }
-  for (const map of [directory.members, directory.byProxy, directory.byConnection]) map.clear();
-  for (const fleet of directory.fleets) for (const member of fleet.members) {
-    const entry = { id: member.id, name: member.name, fleet: fleet.id };
-    directory.members.set(member.id, entry);
-    if (member.proxy) directory.byProxy.set(proxyAddress(member.proxy), entry);
-    if (member.connectionId) directory.byConnection.set(member.connectionId, entry);
+  for (const map of [directory.members, directory.byProxy, directory.byName]) map.clear();
+  for (const fleet of directory.fleets) {
+    directory.byName.set(fleet.name, { id: fleet.id, name: fleet.name });
+    for (const member of fleet.members) {
+      const entry = { id: member.id, name: member.name, fleet: fleet.id };
+      directory.members.set(member.id, entry);
+      if (member.proxy) directory.byProxy.set(proxyAddress(member.proxy), entry);
+    }
   }
   for (const listener of listeners) listener();
 }

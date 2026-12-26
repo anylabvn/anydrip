@@ -30,8 +30,8 @@ export function settingsPane(area) {
   const table = createTable({
     key: (spec) => spec.key, label: "Thông số liên quan", empty: "Chưa đọc được thông số.",
     columns: [
-      { id: "name", label: "Thông số", width: 206, get: (spec) => ({ text: spec.label, href: configHref(area, { key: spec.key }), title: spec.description }) },
-      { id: "value", label: "Đang dùng", min: 160, num: true, get: (spec) => describe(spec, draft.saved(spec.key)) },
+      { id: "name", label: "Thông số", width: 186, get: (spec) => ({ text: spec.label, href: configHref(area, { key: spec.key }), title: spec.description }) },
+      { id: "value", label: "Đang dùng", min: 150, num: true, get: (spec) => describe(spec, draft.saved(spec.key)) },
     ],
   });
   const refresh = () => table.update(draft.ready ? draft.schema.settings.filter((spec) => !spec.advanced && draft.areaOf(spec.key) === area) : []);

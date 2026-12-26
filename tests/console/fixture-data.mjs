@@ -22,7 +22,7 @@ export function createData(scenario) {
   let paused = false;
 
   const proxies = empty ? [] : Array.from({ length: 640 }, (_, index) => {
-    const state = index < (degraded ? 4 : blocked ? 0 : memberCount + 9) ? "usable" : ["unchecked", "failed", "stale", "unadmitted", "blocked", "suspect", "quarantine"][index % 7];
+    const state = index < (degraded ? 6 : blocked ? 0 : memberCount + 9) ? "usable" : ["unchecked", "failed", "stale", "unadmitted", "blocked", "suspect", "quarantine"][index % 7];
     const protocol = ["http", "https", "socks5", "socks4"][index % 4], checked = !["unchecked", "unadmitted"].includes(state), good = ["usable", "stale", "suspect"].includes(state);
     const url = `${protocol}://${index % 5 ? "" : "user:secret@"}10.${20 + (index % 7)}.${index % 251}.${(index * 7) % 250}:${[8080, 3128, 1080][index % 3]}`;
     return {
@@ -42,14 +42,17 @@ export function createData(scenario) {
       else if (phase === "supplying" || (phase === "degraded" && index >= 3)) [state, reason] = ["no_proxy", "Chưa đủ proxy đạt kiểm tra, đang tìm thêm."];
       else if (scenario === "fifty" && index % 11 === 5) [state, reason] = ["cooldown", "Dịch vụ AI báo gửi quá nhanh, đang chờ hết thời gian."];
       const used = ["ready", "auth", "cooldown"].includes(state);
+      // null: the user has to act; 0: being worked on, no fixed time; a tick: the wait ends then.
+      const next = state === "cooldown" ? Date.now() + 30e3 : ["auth", "broken", "no_key"].includes(state) ? null : 0;
       return { id: `${id}-${index + 1}`, name: `${name}-${pad(index + 1)}`, clientId: "c-" + (7919 * (index + 3)).toString(16) + "a41f", machineId: "m-" + (104729 * (index + 5)).toString(16), proxy: used ? free[index]?.url || "" : "",
-        state, reason, action, keyEnv: "ANYDRIP_KEY_QWEN_" + (index + 1), createdAt: Date.now() - 7200e3 + index * 60e3, replaces: null, connectionId: used ? `conn-${id}-${index}` : "", lastOkAt: used ? Date.now() - index * 9000 : 0, requests: used ? 240 + index * 17 : 0, failures: state === "ready" ? index % 3 : used ? 9 : 0, p95Ms: used ? 1300 + index * 40 : null };
+        state, reason, action, nextAttemptAt: next, keyEnv: "ANYDRIP_KEY_QWEN_" + (index + 1), createdAt: Date.now() - 7200e3 + index * 60e3, replaces: null, connectionId: used ? `conn-${id}-${index}` : "", lastOkAt: used ? Date.now() - index * 9000 : 0, requests: used ? 240 + index * 17 : 0, failures: state === "ready" ? index % 3 : used ? 9 : 0, p95Ms: used ? 1300 + index * 40 : null };
     });
     const reason = { paused: { code: "paused", message: "Nhóm đang tạm dừng.", action: "Bấm chạy tiếp." }, blocked: { code: "auth_failed", message: "Dịch vụ AI từ chối khoá hoặc quyền (mã 401).", action: key }, degraded: { code: "proxy_shortage", message: "Chưa đủ proxy đạt kiểm tra, đang tìm thêm." }, supplying: { code: "proxy_shortage", message: "Chưa đủ proxy đạt kiểm tra, đang tìm thêm." } }[phase] || null;
     return { id, name, enabled: phase !== "paused", count, combo: { name: name + "-combo", strategy: "round-robin" },
       upstream: { kind: "openai-compatible", apiType: "chat", baseUrl: "https://api.example.test/v1", keyEnv: "ANYDRIP_KEY_QWEN_{n}", models: models.slice(0, 2) }, proxy: { mode: "exclusive", protocols: [] },
       identity: { clientHeader: "X-AnyDrip-Client-Id", machineHeader: "X-AnyDrip-Machine-Id", userAgent: "" }, recovery: {},
-      phase, ready: members.filter((member) => member.state === "ready").length, desired: count, reason, nextAttemptAt: ["degraded", "supplying"].includes(phase) ? Date.now() + 24000 : 0, removing: false, replacements: [], members, ...extra };
+      phase, ready: members.filter((member) => member.state === "ready").length, desired: count, reason,
+      nextAttemptAt: ["degraded", "supplying"].includes(phase) ? Date.now() + 24e3 : ["blocked", "paused"].includes(phase) ? null : 0, removing: false, replacements: [], members, ...extra };
   }
   const fleets = [];
   if (!empty) {
@@ -59,12 +62,17 @@ export function createData(scenario) {
   if (degraded) {
     // Every way a provider can be out of work, plus a replacement on its way and two finished ones.
     const [fleet] = fleets, [first, old, limited, refused, broken] = fleet.members, busy = { proxy: old.proxy, connectionId: "conn-f1-1", requests: 200, failures: 7, lastOkAt: Date.now() - 300e3 };
-    Object.assign(old, { state: "replacing", reason: "Provider hỏng đang được thay bằng provider mới." });
-    Object.assign(limited, { state: "cooldown", reason: "Dịch vụ AI báo gửi quá nhanh, đang chờ hết thời gian." });
-    Object.assign(refused, busy, { state: "auth", reason: "Dịch vụ AI từ chối khoá hoặc quyền (mã 403).", action: "Kiểm tra khoá trong ANYDRIP_KEY_QWEN_4 rồi bấm thử lại.", connectionId: "conn-f1-3", proxy: proxies[3].url });
-    Object.assign(broken, busy, { state: "broken", reason: "Provider bị hỏng nhưng đã hết số lần thay mới trong giờ này.", action: "Kiểm tra nguyên nhân rồi bấm thử lại.", connectionId: "conn-f1-4", proxy: proxies[300].url });
+    Object.assign(old, { state: "replacing", reason: "Provider hỏng đang được thay bằng provider mới.", nextAttemptAt: 0 });
+    Object.assign(limited, { state: "cooldown", reason: "Dịch vụ AI báo gửi quá nhanh, đang chờ hết thời gian.", nextAttemptAt: Date.now() + 30e3 });
+    Object.assign(refused, busy, { state: "auth", reason: "Dịch vụ AI từ chối khoá hoặc quyền (mã 403).", action: "Kiểm tra khoá trong ANYDRIP_KEY_QWEN_4 rồi bấm thử lại.", nextAttemptAt: null, connectionId: "conn-f1-3", proxy: proxies[3].url });
+    Object.assign(broken, busy, { state: "broken", reason: "Provider bị hỏng nhưng đã hết số lần thay mới trong giờ này.", action: "Kiểm tra nguyên nhân rồi bấm thử lại.", nextAttemptAt: null, connectionId: "conn-f1-4", proxy: proxies[300].url });
     first.replaces = "f1-old-1";
-    fleet.members.push({ ...old, id: "f1-9", clientId: "c-77aa10", machineId: "m-77aa10", state: "standby", reason: "Đang chuẩn bị và thử provider thay thế.", replaces: old.id, createdAt: Date.now() - 20e3, requests: 0, failures: 0, lastOkAt: 0, p95Ms: null, connectionId: "", proxy: proxies.find((proxy) => proxy.state === "stale").url });
+    // A successor is a whole new provider: its own usable proxy and its own identity, never the ones of the old one.
+    const taken = new Set(fleet.members.map((member) => member.proxy));
+    const spare = proxies.find((proxy) => proxy.state === "usable" && !taken.has(proxy.url));
+    fleet.members.push({ id: "f1-9", name: "qwen-09", clientId: "c-4d9e2b7f", machineId: "m-8a31c05e", proxy: spare.url, state: "standby",
+      reason: "Đang chuẩn bị và thử provider thay thế.", action: "", nextAttemptAt: 0, keyEnv: "ANYDRIP_KEY_QWEN_9", replaces: old.id, createdAt: Date.now() - 20e3,
+      requests: 0, failures: 0, lastOkAt: 0, p95Ms: null, connectionId: "" });
     fleet.replacements = [{ at: Date.now() - 3400e3, oldId: "f1-old-0", newId: "f1-old-1", reason: "errors" }, { at: Date.now() - 900e3, oldId: "f1-old-1", newId: first.id, reason: "proxy" }];
     fleet.ready = 1;
   }
