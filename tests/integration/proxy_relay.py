@@ -203,7 +203,7 @@ class App:
               "proxy restored")
 
     def fleet(self, base, mode, count=1, name="loopback", ident=None):
-        body = {"name": name, "count": count, "combo": {"name": "combo-" + name},
+        body = {"name": name, "count": count,
                 "upstream": {"baseUrl": base + "/v1", "keyEnv": "ANYDRIP_KEY_LAB", "models": [MODEL]},
                 "proxy": {"mode": mode}, "recovery": HOLD}
         if ident:
@@ -213,10 +213,12 @@ class App:
     def members(self, fleet):
         return next(f for f in self.ctl("fleets")["fleets"] if f["id"] == fleet["id"])["members"]
 
-    def bridge(self, member, body=None, headers=None):
-        return self.request("/bridge/" + member["id"] + CHAT,
+    def bridge(self, fleet, body=None, headers=None, member=None):
+        credential = self.stored("fleet:" + fleet["id"])["credential"]
+        probe = {"X-AnyDrip-Probe": member["id"]} if member else {}
+        return self.request("/bridge/" + fleet["id"] + CHAT,
                             body or json.dumps({"model": MODEL, "messages": []}),
-                            {"Authorization": "Bearer " + KEY, **(headers or {})})
+                            {"Authorization": "Bearer " + credential, **probe, **(headers or {})})
 
     def stored(self, key):
         with contextlib.closing(sqlite3.connect(str(Path(self.state) / "gateway.sqlite"))) as db:
@@ -225,11 +227,11 @@ class App:
     def credential(self, fleet, member):
         """What the bridge presents on CONNECT for this member at the fleet's current revision."""
         revision = self.stored("fleet:" + fleet["id"])["revision"]
-        return f"member-{member['id']}.{revision}.lab:{self.stored('proxyRelayCredential')['value']}"
+        return f"fleet-{fleet['id']}.{revision}.lab.{member['id']}:{self.stored('proxyRelayCredential')['value']}"
 
     def connect(self, authority, authorization=None, tail=b"", origin=None):
-        sock = socket.create_connection((HOST, self.admin), timeout=2)
-        sock.settimeout(2)
+        sock = socket.create_connection((HOST, self.admin), timeout=5)
+        sock.settimeout(5)
         headers = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n"
         if authorization:
             headers += "Proxy-Authorization: Basic " + base64.b64encode(authorization.encode()).decode() + "\r\n"
@@ -276,13 +278,19 @@ def http_proxies(count):
 
 
 def certificate(folder):
+    """A one-day certificate carrying its own config: some installed openssl builds look for a
+    compiled-in config path that does not exist here, and fail before reading any option."""
     openssl = shutil.which("openssl") or shutil.which("openssl", path=r"C:\Program Files\Git\usr\bin")
     expect(openssl, "openssl is required to create the temporary TLS fixture")
-    cert, key = Path(folder, "localhost.pem"), Path(folder, "localhost.key")
+    cert, key, config = Path(folder, "localhost.pem"), Path(folder, "localhost.key"), Path(folder, "openssl.cnf")
+    config.write_text("[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n"
+                      "[dn]\nCN = localhost\n"
+                      "[ext]\nbasicConstraints = critical,CA:TRUE\n"
+                      "subjectAltName = DNS:localhost,IP:127.0.0.1\n", encoding="utf-8")
     subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-                    "-keyout", str(key), "-out", str(cert)],
-                   check=True, capture_output=True, env=dict(os.environ, MSYS_NO_PATHCONV="1"))
+                    "-config", str(config), "-keyout", str(key), "-out", str(cert)],
+                   check=True, capture_output=True,
+                   env=dict(os.environ, MSYS_NO_PATHCONV="1", OPENSSL_CONF=str(config)))
     return cert, key
 
 
@@ -406,7 +414,7 @@ def lease_revocation(app, fleet, upstream, proxies):
     proxy.connect_barrier = threading.Event()
     posted = len(upstream.seen)
     with concurrent.futures.ThreadPoolExecutor(1) as worker:
-        pending = worker.submit(app.bridge, member)
+        pending = worker.submit(app.bridge, fleet)
         expect(proxy.connect_entered.wait(1), "race reaches controlled CONNECT barrier")
         app.block(bound)
         proxy.connect_barrier.set()
@@ -424,49 +432,70 @@ def warm_pools(app, fleet, upstream, proxies):
     ready = lambda: app.tunnel()["warm"]["ready"]
 
     app.settings({"output.standbyMode": "fixed", "output.standbyMin": 0, "output.standbyTotal": 0})
-    time.sleep(.05)
-    attempts = app.tunnel()["totals"]["candidates"]["attempts"]
-    time.sleep(.12)
-    expect(app.tunnel()["totals"]["candidates"]["attempts"] == attempts, "zero warm capacity does not spin or dial")
+    # A dial that started before the change may still land. Spinning is repeated dialing, so wait for the
+    # count to stop moving, then require it to keep not moving.
+    def dials():
+        return app.tunnel()["totals"]["candidates"]["attempts"]
+
+    def quiet(seconds):
+        end = time.monotonic() + seconds * 2
+        settled, last = None, dials()
+        while time.monotonic() < end:
+            time.sleep(.05)
+            if dials() != last:
+                last, settled = dials(), None
+                continue
+            settled = settled or time.monotonic()
+            if time.monotonic() - settled >= .2:
+                return True
+        return False
+
+    expect(quiet(2), "dials stop with zero warm capacity")
+    attempts = dials()
+    time.sleep(.3)
+    expect(dials() == attempts, "zero warm capacity does not spin or dial")
 
     app.settings({"output.standbyMin": 1, "output.standbyMax": 2, "output.standbyTotal": 2,
                   "output.standbyTtlMs": 2000, "output.standbyIdleSec": 1})
-    expect(app.bridge(member)[0] == 200, "activate target pool")
+    expect(app.bridge(fleet)[0] == 200, "activate target pool")
     until(lambda: ready() >= 1, "fixed pool filled")
     expect(all(p["target"] <= 1 and p["ready"] + p["pending"] <= 1 for p in pools()),
            "fixed pool has exact target including pending")
     posted, hits = len(upstream.seen), app.tunnel()["totals"]["warmHits"]
-    expect(app.bridge(member)[0] == 200, "consume warm tunnel")
+    expect(app.bridge(fleet)[0] == 200, "consume warm tunnel")
     expect(app.tunnel()["totals"]["warmHits"] > hits, "actual warm hit")
     until(lambda: ready() >= 1, "refill")
     expect(len(upstream.seen) == posted + 1, "warm refill never sends application POST")
-    # Close ready idle proxy tunnels, then require a fresh setup.
+    # Close ready idle proxy tunnels, then require a fresh setup. The route stays usable: a tunnel the
+    # proxy closed while idle is worth nothing, but the proxy itself is still a candidate.
     for proxy in proxies.values():
         proxy.close_idle = True
     until(lambda: ready() == 0, "closed idle tunnels retired")
     for proxy in proxies.values():
         proxy.close_idle = False
     posted = len(upstream.seen)
-    time.sleep(.15)  # a standby tunnel closed early pauses its route for output.proxyPauseMs
-    expect(app.bridge(member)[0] == 200, "half-closed warm tunnel retired before application")
+    # Immediately: retiring a standby tunnel never pauses its route, so this proxy is still a candidate.
+    routes = [r for r in app.tunnel()["routes"] if r["proxy"] == member["proxy"]]
+    expect(not any(r["state"] == "cooldown" for r in routes), "closed standby tunnel does not pause its route")
+    expect(app.bridge(fleet)[0] == 200, "half-closed warm tunnel retired before application")
     expect(len(upstream.seen) == posted + 1, "half-close recovery never replays application POST")
 
     old = {p["generation"] for p in pools()}
     fleet = app.fleet(url(upstream), "sticky", name="new-generation", ident=fleet["id"])
     member = app.members(fleet)[0]
-    expect(app.bridge(member)[0] == 200, "new generation admitted")
+    expect(app.bridge(fleet)[0] == 200, "new generation admitted")
     until(lambda: not any(p["generation"] in old and (p["ready"] or p["pending"]) for p in pools()),
           "old generation drained")
     app.settings({"output.standbyTtlMs": 150})
     time.sleep(.3)
-    expect(app.bridge(member)[0] == 200, "expired warm tunnels replaced")
+    expect(app.bridge(fleet)[0] == 200, "expired warm tunnels replaced")
     expect(ready() <= 2, "global warm capacity bounded")
 
     for proxy in proxies.values():
         proxy.connect_delay = .035
     app.settings({"output.standbyMode": "adaptive", "output.standbyTtlMs": 5000})
     with concurrent.futures.ThreadPoolExecutor(3) as workers:
-        results = list(workers.map(lambda _: app.bridge(member)[0], range(3)))
+        results = list(workers.map(lambda _: app.bridge(fleet)[0], range(3)))
     expect(all(code == 200 for code in results), "concurrent demand succeeds without replay")
     expect(pools() and all(p["target"] <= 2 for p in app.tunnel()["warm"]["pools"]),
            "adaptive target stays within configured maximum")
@@ -478,11 +507,11 @@ def warm_pools(app, fleet, upstream, proxies):
 
     # A model response and a streaming response may outlive the setup budget.
     started = time.monotonic()
-    expect(app.bridge(member, b'{"model":"org/model/slash","delay":0.25}')[0] == 200,
+    expect(app.bridge(fleet, b'{"model":"org/model/slash","delay":0.25}')[0] == 200,
            "slow model is not a setup timeout")
     expect(time.monotonic() - started >= .2, "fixture really delayed model")
     upstream.release.set()
-    expect(b"[DONE]" in app.bridge(member, b'{"model":"org/model/slash","stream":true}')[1],
+    expect(b"[DONE]" in app.bridge(fleet, b'{"model":"org/model/slash","stream":true}')[1],
            "stream drains after setup")
     upstream.release.clear()
     return fleet
@@ -493,15 +522,15 @@ def bound_route(app, fleet, upstream, proxies):
     member = app.members(fleet)[0]
     other = next(server for address, server in proxies.items() if address != member["proxy"])
     before = len(other.seen)
-    expect(app.bridge(member)[0] == 200, "bound route succeeds")
+    expect(app.bridge(fleet)[0] == 200, "bound route succeeds")
     expect(len(other.seen) == before, "bound member never rotates to another proxy")
     app.settings({"output.standbyMin": 1, "output.standbyTotal": 2})
-    expect(app.bridge(member)[0] == 200, "activate warm lease")
+    expect(app.bridge(fleet)[0] == 200, "activate warm lease")
     until(lambda: app.tunnel()["warm"]["ready"] >= 1, "warm lease")
     for address in proxies:
         app.block(address)
     before = len(upstream.seen)
-    expect(app.bridge(member)[0] != 200 and len(upstream.seen) == before, "revoked lease fails closed without direct")
+    expect(app.bridge(fleet)[0] != 200 and len(upstream.seen) == before, "revoked lease fails closed without direct")
     until(lambda: not any(p["ready"] or p["pending"] for p in app.tunnel()["warm"]["pools"]
                           if p["scope"] == "member-" + member["id"]), "revoked warm tunnels dropped")
     app.settings({"output.standbyMin": 0, "output.standbyTotal": 0})
@@ -511,7 +540,7 @@ def bound_route(app, fleet, upstream, proxies):
 
 def observability(app, fleet):
     member = app.members(fleet)[0]
-    expect(app.bridge(member, headers={"X-AnyDrip-Trace": "relay-trace"})[0] == 200, "traced call")
+    expect(app.bridge(fleet, headers={"X-AnyDrip-Trace": "relay-trace"})[0] == 200, "traced call")
 
     def spans():
         found = app.ctl("trace", id="relay-trace")["spans"]
@@ -547,7 +576,7 @@ def managed(exe):
             fleet = tls_warm(app, fleet, proxies)
             fleet = app.fleet(url(upstream), "sticky", ident=fleet["id"])
             posted = len(upstream.seen)
-            expect(app.bridge(app.members(fleet)[0])[0] == 200, "managed default wrapper succeeds")
+            expect(app.bridge(fleet)[0] == 200, "managed default wrapper succeeds")
             expect(len(upstream.seen) == posted + 1, "exactly one application POST")
             lease_revocation(app, fleet, upstream, proxies)
             fleet = warm_pools(app, fleet, upstream, proxies)
@@ -562,7 +591,7 @@ def managed(exe):
                    "member identity survives restart")
             expect(app.credential(fleet, restored) == credential, "relay credential survives restart")
             until(lambda: app.members(fleet)[0]["proxy"], "binding after restart")
-            expect(app.bridge(app.members(fleet)[0])[0] != 500, "bridge answers after restart")
+            expect(app.bridge(fleet)[0] != 500, "bridge answers after restart")
     print("proxy-relay-managed-loopback", flush=True)
 
 
@@ -577,7 +606,7 @@ def racing(exe):
         stalled.kind = "blackhole"
         for _ in range(2):  # one of the two turns prefers the stalled route
             started = time.monotonic()
-            expect(app.bridge(member)[0] == 200, "stalled route races a healthy SOCKS route")
+            expect(app.bridge(fleet)[0] == 200, "stalled route races a healthy SOCKS route")
             expect(time.monotonic() - started < .75, "bounded real setup race")
         expect(len(upstream.seen) == 2 and socks.accepted >= 2, "race sends one POST per call")
 
@@ -587,7 +616,7 @@ def racing(exe):
         until(lambda: app.members(fleet)[0]["proxy"] == stalled_url, "bound to the stalled route")
         app.allow(socks_url)
         started = time.monotonic()
-        expect(app.bridge(member)[0] != 200, "all bad routes fail closed")
+        expect(app.bridge(fleet)[0] != 200, "all bad routes fail closed")
         expect(time.monotonic() - started < .75 and len(upstream.seen) == 2,
                "total budget without application replay")
 
@@ -595,7 +624,7 @@ def racing(exe):
         time.sleep(.25)
         attempts = app.tunnel()["totals"]["candidates"]["attempts"]
         with concurrent.futures.ThreadPoolExecutor(4) as workers:
-            failed = list(workers.map(lambda _: app.bridge(member)[0], range(4)))
+            failed = list(workers.map(lambda _: app.bridge(fleet)[0], range(4)))
         expect(all(code != 200 for code in failed), "concurrent half-open callers fail closed")
         expect(app.tunnel()["totals"]["candidates"]["attempts"] - attempts <= 1, "only one global half-open attempt")
         expect(len(upstream.seen) == 2, "circuit attempts carry no application bytes")
@@ -608,9 +637,9 @@ def racing(exe):
         refused_port = closed.getsockname()[1]
         closed.close()
         fleet = app.fleet("http://" + HOST + ":" + str(refused_port), "sticky", ident=fleet["id"])
-        expect(app.bridge(app.members(fleet)[0])[0] != 200, "origin refusal fails setup")
+        expect(app.bridge(fleet)[0] != 200, "origin refusal fails setup")
         fleet = app.fleet(url(upstream), "sticky", ident=fleet["id"])
-        expect(app.bridge(app.members(fleet)[0])[0] == 200,
+        expect(app.bridge(fleet)[0] == 200,
                "origin refusal never pauses a healthy proxy for another target")
     print("proxy-relay-race-loopback", flush=True)
 
@@ -622,14 +651,14 @@ def exclusive_release(exe):
         first = app.fleet(url(upstream), "exclusive", count=2, name="first")
         members = app.members(first)
         for member in members:
-            expect(app.bridge(member)[0] == 200, "exclusive member uses its allocated route")
+            expect(app.bridge(first, member=member)[0] == 200, "exclusive member uses its allocated route")
         expect(len(upstream.seen) == 2, "exclusive members each send one POST")
         expect({m["proxy"] for m in members} == set(proxies), "exclusive members never share a route")
         app.fleet(url(upstream), "direct", count=2, name="first", ident=first["id"])
         second = app.fleet(url(upstream), "exclusive", count=2, name="second")
         expect({m["proxy"] for m in app.members(second)} == set(proxies), "released routes are reallocated")
         for member in app.members(second):
-            expect(app.bridge(member)[0] == 200, "released exclusive route completes a request")
+            expect(app.bridge(second, member=member)[0] == 200, "released exclusive route completes a request")
         expect(len(upstream.seen) == 4, "each reallocated route sends exactly one new POST")
     print("proxy-relay-exclusive-loopback", flush=True)
 
@@ -669,9 +698,10 @@ def control_limits(exe):
             app.proxies([address for _, address in servers])
             app.settings({"output.connectMs": 200, "output.setupBudgetMs": 350,
                           "output.maxAttempts": attempts, "output.backupDelayMs": delay})
-            member = app.members(app.fleet(url(upstream), "round-robin"))[0]
+            fleet = app.fleet(url(upstream), "round-robin")
+            member = app.members(fleet)[0]
             before_first = [server.accepted for server, _ in servers]
-            expect(app.bridge(member)[0] == 200, "baseline turn")
+            expect(app.bridge(fleet)[0] == 200, "baseline turn")
             used = next(i for i, (server, _) in enumerate(servers) if server.accepted > before_first[i])
             # The next turn prefers the other route; break exactly that one.
             primary, healthy = servers[1 - used][0], servers[used][0]
@@ -680,7 +710,7 @@ def control_limits(exe):
             before = app.tunnel()
             posted = len(upstream.seen)
             started = time.monotonic()
-            status = app.bridge(member)[0]
+            status = app.bridge(fleet)[0]
             elapsed = time.monotonic() - started
             success = attempts == 2
             expect((status == 200) is success, "distinct route attempt cap controls fallback")

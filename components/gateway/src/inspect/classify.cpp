@@ -1,13 +1,30 @@
 #include "anydrip/gateway/guard.hpp"
+#include "anydrip/core/settings.hpp"
 #include <curl/curl.h>
 
 namespace anydrip {
+namespace {
+// The longest wait the settings schema lets an operator configure. Reusing the declared maximum keeps
+// the ceiling in one place: a header asking for more than we would ever wait is treated as that long,
+// never as decades and never as a literal buried here.
+Tick longestRetrySec() {
+    static const Tick seconds = [] {
+        for (const auto &spec : Settings::schema()["settings"])
+            if (str(spec, "key") == "fleet.rateLimitWaitSec")
+                return Tick(spec.value("max", 0));
+        return Tick(0);
+    }();
+    return seconds;
+}
+} // namespace
+
 std::string appError(const J &j) {
     if (!j.is_object())
         return "";
     const auto type = str(j, "type");
     if ((j.contains("error") && !j["error"].is_null() && j["error"] != false) || type == "error" ||
         type == "response.failed" || str(j, "status") == "failed") {
+        // Safe: this body arrived through parseBody, so its depth is already bounded.
         const auto s = lower(dump(j));
         auto has = [&](std::initializer_list<const char *> words) {
             return std::any_of(words.begin(), words.end(),
@@ -39,12 +56,15 @@ bool retryable(const std::string &error) {
 }
 
 Tick retryAfter(const std::string &value) {
-    constexpr int longestSec = 86400; // a header asking for more than a day is treated as a day
+    const auto ceiling = longestRetrySec();
     if (value.empty())
         return 0;
-    if (value.find_first_not_of("0123456789") == std::string::npos)
-        return Tick(number(value, longestSec)) * 1000;
+    if (value.find_first_not_of("0123456789") == std::string::npos) {
+        // A number too large for an int is the ceiling, not a small default: 999999999 s is not a wait.
+        const auto digits = value.substr(0, std::min<std::size_t>(value.size(), 10));
+        return std::min<Tick>(Tick(number(digits, int(ceiling))), ceiling) * 1000;
+    }
     const auto date = curl_getdate(value.c_str(), nullptr);
-    return std::clamp<Tick>(Tick(date) * 1000 - epoch(), 0, Tick(longestSec) * 1000);
+    return std::clamp<Tick>(Tick(date) * 1000 - epoch(), 0, ceiling * 1000);
 }
 } // namespace anydrip

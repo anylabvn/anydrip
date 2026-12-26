@@ -1,7 +1,7 @@
 #include "context.hpp"
 
-// Turns previously stored provider profiles into fleets, keeping their identities and
-// 9Router resources. The old rows stay untouched; anything unclear is only reported.
+// Turns previously stored provider profiles into fleets, keeping their identities and proxies.
+// The old rows stay untouched; anything unclear is only reported.
 namespace anydrip {
 namespace {
 constexpr auto marker = "fleetMigration";
@@ -38,8 +38,8 @@ void splitKey(Profile &profile) {
 std::string groupKey(const Profile &profile) {
     const J &p = profile.data;
     J shared = J::object();
-    for (auto key : {"kind", "apiType", "baseUrl", "models", "combo", "comboStrategy", "clientHeader",
-                     "machineHeader", "userAgent", "recovery", "enabled"})
+    for (auto key : {"kind", "apiType", "baseUrl", "models", "clientHeader", "machineHeader", "userAgent",
+                     "recovery", "enabled"})
         shared[key] = p.value(key, J());
     shared["mode"] = str(p.value("proxy", J::object()), "mode");
     shared["keyEnv"] = profile.keyPattern;
@@ -47,16 +47,36 @@ std::string groupKey(const Profile &profile) {
     return dump(shared);
 }
 
+// The fleet name is also the model prefix in 9Router, so it must be a plain token.
+std::string sanitizeName(std::string base) {
+    std::string out;
+    for (const char c : base) {
+        const bool ok = std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.';
+        const char next = ok ? c : '-';
+        if (next == '-' && (out.empty() || out.back() == '-'))
+            continue;
+        out.push_back(next);
+    }
+    while (!out.empty() && out.back() == '-')
+        out.pop_back();
+    if (out.empty())
+        out = "fleet";
+    if (out.size() > 100)
+        out.resize(100);
+    return out;
+}
+
 std::string fleetName(const std::vector<Profile> &group, std::set<std::string> &used) {
-    auto base = str(group.front().data, "name", "nhóm");
+    auto base = str(group.front().data, "name", "fleet");
     if (group.size() > 1) {
         const auto last = base.find_last_not_of("0123456789");
         if (last != std::string::npos && base[last] == ' ')
             base.erase(last);
     }
+    base = sanitizeName(base);
     auto name = base;
     for (int n = 2; !used.insert(name).second; ++n)
-        name = base + " (" + std::to_string(n) + ")";
+        name = base + "-" + std::to_string(n);
     return name;
 }
 
@@ -78,7 +98,6 @@ J fleetBody(const std::vector<Profile> &group, const std::string &name, int coun
             // A draft that was never applied must not start provisioning on its own.
             {"enabled", group.front().applied && p.value("enabled", true)},
             {"count", count},
-            {"combo", {{"name", str(p, "combo")}, {"strategy", str(p, "comboStrategy", "fallback")}}},
             {"upstream", {{"kind", str(p, "kind", "openai-compatible")}, {"apiType", str(p, "apiType", "chat")},
                           {"baseUrl", str(p, "baseUrl")}, {"keyEnv", group.front().keyPattern},
                           {"models", p.value("models", J::array())}}},
@@ -116,7 +135,7 @@ void migrateProfiles(ControlContext &c) {
         splitKey(profile);
         groups[groupKey(profile)].push_back(profile);
     }
-    std::set<std::string> names, migrated;
+    std::set<std::string> names;
     for (auto &[_, group] : groups) {
         std::sort(group.begin(), group.end(), [](const Profile &a, const Profile &b) {
             return std::tuple(a.index, str(a.data, "name")) < std::tuple(b.index, str(b.data, "name"));
@@ -140,18 +159,12 @@ void migrateProfiles(ControlContext &c) {
                 m.index = numbered ? profile.index : ++next;
                 m.clientId = str(profile.data, "clientId");
                 m.machineId = str(profile.data, "machineId");
-                m.resource = "anydrip/profile/" + id;
-                m.prefix = "ad-" + id;
                 m.proxy = str(bindings.value(id, J::object()), "url");
-                const J owned = journal.value(id, J::object());
-                m.nodeId = str(owned, "nodeId");
-                m.connectionId = str(owned, "connectionId");
                 if (str(health.value(id, J::object()), "state") == "paused")
                     m.health = MemberHealth::from({{"circuit", "paused"}, {"cause", "auth"}});
                 if (m.id.empty() || m.clientId.empty() || m.machineId.empty())
                     throw std::invalid_argument("missing identity");
                 fleet.members.push_back(std::move(m));
-                migrated.insert(id);
             }
             c.reconciler->adopt(std::move(fleet));
         } catch (const std::exception &) {
@@ -164,10 +177,11 @@ void migrateProfiles(ControlContext &c) {
         }
     }
     for (const auto &[id, _] : journal.items())
-        if (!profiles.contains(id))
-            problems.push_back(problem(id, "Provider anydrip/profile/" + id + " đã xoá nhưng có thể còn trong 9Router.",
-                                       "Xoá nó trong trang 9Router."));
-    c.reconciler->adoptCombos(state.value("combos", J::object()), migrated);
+        problems.push_back(problem(id, "Provider anydrip/profile/" + id + " của bản cũ có thể còn trong 9Router.",
+                                   "Gỡ provider cũ trong trang 9Router."));
+    if (state.contains("combos") && state["combos"].is_object() && !state["combos"].empty())
+        problems.push_back(problem("combos", "Nhóm mô hình ghép của bản cũ có thể còn trong 9Router.",
+                                   "Kiểm tra và xoá nhóm ghép cũ trong trang 9Router."));
     c.db.put(marker, {{"done", true}, {"problems", problems}});
 }
 } // namespace anydrip

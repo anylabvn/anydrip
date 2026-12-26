@@ -22,7 +22,7 @@ void Events::dispatch() {
         terminal = true;
         return;
     }
-    const J j = parse(data);
+    const J j = parseBody(data);
     if (j.is_discarded() || (!j.is_object() && !j.is_array())) {
         error = "invalid_sse";
         return;

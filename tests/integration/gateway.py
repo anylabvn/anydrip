@@ -110,11 +110,14 @@ def live_reconfiguration(ctl, port, s):
     assert limits["active"] == 1 and limits["maxPerSecond"] == 2, limits
     assert response.read() == END, "live change must not cut an established stream"
     h.close()
-    time.sleep(1.05)
-    started = time.monotonic()
+    # Wait for the rate window itself to empty instead of guessing how long a second lasts on this
+    # machine, then measure what reached 9Router rather than how long the client took.
+    until(lambda: ctl("monitor")["input"]["rate"]["rps"] == 0, "rate window empty")
+    before = len([1 for case, *_ in s.seen if case == "normal"])
     for _ in range(3):
         assert call(port)[0] == 200
-    assert time.monotonic() - started > 0.9, "new per-second limit holds the third request"
+    starts = [when for case, when, *_ in s.seen if case == "normal"][before:]
+    assert len(starts) == 3 and starts[2] - starts[0] > 0.9, ("per-second limit holds the third request", starts)
     assert refused(ctl.port, "settings", values={"input.maxActive": 0})
     assert ctl("monitor")["input"]["limits"]["active"] == 1, "a rejected patch changes nothing"
     configure(ctl, input_maxActive=4, input_maxPerSecond=0, router_timeoutMs=120000)
@@ -151,6 +154,26 @@ def limits_from_upstream(ctl, port, s):
     assert code == 429 and "Retry-After" in headers and not s.hits["blocked"]
     view = ctl("router", action="providers")
     assert view["connections"] and "secret-hidden" not in str(view)
+
+
+def combination_circuits(ctl, port, s):
+    """A model name without "/" has no provider, and must not block every other such model."""
+    configure(ctl, router_retries=0, router_breakerFailures=40, input_deadlineMs=600)
+    blocked = json.dumps({"model": "combo-a", "messages": []}).encode()
+    assert call(port, "429", blocked)[0] == 429
+    circuits = ctl("monitor")["router"]["circuits"]
+    assert any(row["scope"] == "model:combo-a" for row in circuits), circuits
+    assert not any(row["scope"] == "provider:unknown" for row in circuits), "no shared provider key is used"
+    seen = len(s.seen)
+    for model in ("combo-b", "combo-c"):
+        body = json.dumps({"model": model, "messages": []}).encode()
+        assert call(port, "normal", body)[0] == 200, model + " is not blocked by another model's 429"
+    assert len(s.seen) == seen + 2, "both models reached 9Router"
+    # A model that does carry a provider still shares that provider's circuit.
+    assert call(port, "429", json.dumps({"model": "lab/one"}).encode())[0] == 429
+    assert any(row["scope"] == "provider:lab" for row in ctl("monitor")["router"]["circuits"])
+    configure(ctl, router_retries=2, input_deadlineMs=180000)
+    print("combination circuits passed", flush=True)
 
 
 def proxies(ctl, state, probe_server, second):
@@ -204,6 +227,7 @@ def run(exe):
             live_reconfiguration(ctl, port, s)
             traces_and_series(ctl, port, s)
             limits_from_upstream(ctl, port, s)
+            combination_circuits(ctl, port, s)
             proxies(ctl, state, s, second)
         with gateway(exe, upstream, state) as (_, a):
             assert control(a, "settings")["values"]["input.maxActive"] == 2

@@ -22,7 +22,7 @@ bool worksForAPeer(const FleetState &state, const Member &member, const ReplaceF
         if (other.id == member.id || !other.active())
             continue;
         alone = false;
-        if (writes ? facts.provisioned.contains(other.id)
+        if (writes ? facts.provisioned.contains(state.fleet.id)
                    : other.health.lastOkAt && other.health.lastOkAt >= member.health.streakSince)
             return true;
     }
@@ -34,9 +34,14 @@ std::string blameErrors(const FleetState &state, Member &member, const std::vect
                         const ReplaceFacts &facts) {
     if (worksForAPeer(state, member, facts, false))
         return "errors";
+    // No check address: the service and its way out cannot be told apart, so nothing is replaced.
+    if (!facts.probeConfigured || state.fleet.direct() || state.fleet.perRequest()) {
+        member.upstreamDown = true;
+        return "";
+    }
     const auto view = std::find_if(proxies.begin(), proxies.end(),
                                    [&](const ProxyView &v) { return v.url == member.proxy; });
-    if (!facts.probeConfigured || state.fleet.direct() || state.fleet.perRequest() || view == proxies.end()) {
+    if (view == proxies.end()) { // its proxy is gone from the inventory: nothing to ask about
         member.upstreamDown = true;
         return "";
     }
@@ -61,35 +66,103 @@ const ProxyView *viewOf(const std::vector<ProxyView> &proxies, const std::string
     return found == proxies.end() ? nullptr : &*found;
 }
 
+// What a refusal means for this fleet: auth | rate_limit.
+std::string refusalCode(const Member &member) {
+    return member.health.cause == "rate_limit" || member.health.circuit == "cooldown" ? "rate_limit" : "auth";
+}
+
+// The reason a fleet stopped: `streak` members in a row along the replacement chain were refused
+// for the same reason. 0 means the fleet never stops on refusals.
+J refusedTwice(const FleetState &state, Tick at, int streak) {
+    if (streak <= 0)
+        return nullptr;
+    const Tick from = std::max(at - hourMs, state.windowFrom);
+    const J &rows = state.refusals;
+    for (std::size_t i = rows.size(); i-- > 0;) {
+        const J &entry = rows[i];
+        if (entry.value("at", Tick(0)) <= from)
+            break;
+        const auto code = str(entry, "code");
+        int count = 1;
+        auto predecessor = str(entry, "replaces");
+        while (!predecessor.empty() && count < streak) {
+            bool found = false;
+            for (std::size_t j = i; j-- > 0;) {
+                const J &older = rows[j];
+                if (older.value("at", Tick(0)) <= from)
+                    break;
+                if (str(older, "member") != predecessor)
+                    continue;
+                if (str(older, "code") != code)
+                    return nullptr; // the chain changed reason: not one streak
+                ++count;
+                predecessor = str(older, "replaces");
+                found = true;
+                break;
+            }
+            if (!found)
+                break;
+        }
+        if (count >= streak)
+            return {{"code", code}, {"member", str(entry, "member")}};
+        return nullptr;
+    }
+    return nullptr;
+}
+
+// Records a refusal once per member, so a successor refused for the same reason stays visible.
+void recordRefusal(FleetState &state, const Member &member, const std::string &code, Tick at) {
+    const Tick from = std::max(at - hourMs, state.windowFrom);
+    for (std::size_t i = state.refusals.size(); i-- > 0;) {
+        const J &entry = state.refusals[i];
+        if (entry.value("at", Tick(0)) <= from)
+            break;
+        if (str(entry, "member") == member.id)
+            return; // this member is already counted for this refusal
+    }
+    state.refusals.push_back({{"at", at}, {"member", member.id}, {"code", code}, {"replaces", member.replaces}});
+    while (state.refusals.size() > keptReplacements)
+        state.refusals.erase(state.refusals.begin());
+}
+
 // Failing because of checks or traffic, as opposed to a decision of the user.
 bool brokeByItself(const ProxyView *view) {
     return view && (view->state == ProxyState::Cooling || view->state == ProxyState::Quarantine);
 }
 
+// A spare that answered its own check since proves the check address works, without a direct call.
+bool sparePassed(const std::vector<ProxyView> &proxies, const ProxyView &view) {
+    return std::any_of(proxies.begin(), proxies.end(), [&](const ProxyView &spare) {
+        return bindable(spare.state) && !spare.probeFailed && spare.checkedAt >= view.checkedAt;
+    });
+}
+
 // When every member of a group loses its way out at once, the service or the check address
 // is the likelier cause. The proxy counts as dead only if its own check failed and a spare
-// has passed one since, which shows the check address works.
-bool provenDead(const Member &member, const std::vector<ProxyView> &proxies) {
+// has passed one since, which shows the check address works. A direct call to the check
+// address that just succeeded is that same evidence, without waiting for a spare.
+bool provenDead(const Member &member, const std::vector<ProxyView> &proxies, const ReplaceFacts &facts) {
     const auto *view = viewOf(proxies, member.proxy);
     if (!brokeByItself(view))
         return true;
     if (!view->probeFailed || member.health.lastOkAt > view->checkedAt)
         return false;
-    return std::any_of(proxies.begin(), proxies.end(), [&](const ProxyView &spare) {
-        return bindable(spare.state) && !spare.probeFailed && spare.checkedAt >= view->checkedAt;
-    });
+    if (facts.checkAddress == CheckAddress::Reachable) // a direct call to the address just worked
+        return true;
+    return sparePassed(proxies, *view);
 }
 
+// A group, not a single member: one member losing its proxy says nothing about the others.
 bool wholeGroupLost(const FleetState &state, const std::vector<ProxyView> &proxies) {
-    bool any = false;
+    int active = 0;
     for (const auto &member : state.members) {
         if (!member.active())
             continue;
+        ++active;
         if (!lostProxy(state.fleet, member, proxies))
             return false;
-        any = true;
     }
-    return any;
+    return active > 1;
 }
 
 std::string breakage(const FleetState &state, Member &member, const std::vector<ProxyView> &proxies,
@@ -97,11 +170,12 @@ std::string breakage(const FleetState &state, Member &member, const std::vector<
     if (lostProxy(state.fleet, member, proxies)) {
         // A check that failed before the last successful call is outdated.
         const auto *view = viewOf(proxies, member.proxy);
-        if (groupLost ? provenDead(member, proxies)
+        if (groupLost ? provenDead(member, proxies, facts)
                       : !(brokeByItself(view) && member.health.lastOkAt > view->checkedAt))
             return "proxy";
-        member.upstreamDown = groupLost;
-        member.recheck = groupLost;
+        // Nothing proves it dead: wait, and condemn no proxy until the check address answers.
+        member.upstreamDown = true;
+        member.recheck = !groupLost;
         return "";
     }
     if (member.health.streak >= recovery.replaceAfterFailures)
@@ -138,6 +212,10 @@ bool freeProxy(const std::map<std::string, FleetState> &fleets, const Fleet &fle
     return false;
 }
 } // namespace
+
+J refusalStop(const FleetState &state, const Recovery &recovery, Tick at) {
+    return refusedTwice(state, at, recovery.refusalStreakBeforeStop);
+}
 
 Proof judgeProof(const OutputOutcome &outcome) {
     const int status = outcome.status;
@@ -210,6 +288,37 @@ bool allowanceLeft(const FleetState &state, const Recovery &recovery, Tick at) {
     return used < recovery.maxReplacementsPerHour;
 }
 
+// Every active member broke in the same window: the service, or the address used to check it.
+// Every active member failed its own calls in the same window: the service, not a proxy, is
+// the likelier cause. A member that only lost its way out is not counted here.
+bool groupBroke(const FleetState &state, const std::vector<ProxyView> &proxies, const Recovery &recovery) {
+    int active = 0;
+    for (const auto &member : state.members) {
+        if (!member.active())
+            continue;
+        (void)proxies;
+        ++active;
+        if (member.health.streak >= recovery.replaceAfterFailures)
+            continue;
+        return false;
+    }
+    return active > 1;
+}
+
+bool checkAddressNeeded(const std::map<std::string, FleetState> &fleets, const std::vector<ProxyView> &proxies,
+                        const FleetDefaults &defaults) {
+    for (const auto &[_, state] : fleets) {
+        if (state.removing || !state.fleet.enabled || state.fleet.direct())
+            continue;
+        const auto recovery = state.fleet.recovery(defaults);
+        if (recovery.replacesRefusals() && !refusalStop(state, recovery, epoch()).is_null())
+            continue;
+        if (wholeGroupLost(state, proxies) || groupBroke(state, proxies, recovery))
+            return true;
+    }
+    return false;
+}
+
 bool replaceMembers(std::map<std::string, FleetState> &fleets, const std::vector<ProxyView> &proxies,
                     const ReplaceFacts &facts, const FleetDefaults &defaults) {
     bool changed = false;
@@ -217,7 +326,40 @@ bool replaceMembers(std::map<std::string, FleetState> &fleets, const std::vector
         if (state.removing || !state.fleet.enabled)
             continue;
         const auto recovery = state.fleet.recovery(defaults);
-        const bool groupLost = wholeGroupLost(state, proxies);
+        bool groupLost = wholeGroupLost(state, proxies);
+        const bool groupDown = groupBroke(state, proxies, recovery);
+        const bool replaceRefusals = recovery.replacesRefusals();
+        // A successor refused while it was being prepared is a refusal too: record it before
+        // deciding, or the fleet would keep trying another identity without ever noticing.
+        if (replaceRefusals)
+            for (const auto &member : state.members)
+                if (member.health.frozen())
+                    recordRefusal(state, member, refusalCode(member), facts.at);
+        const auto refusal = replaceRefusals ? refusedTwice(state, facts.at, recovery.refusalStreakBeforeStop) : J(nullptr);
+        // A successor refused for the same reason twice running stops the fleet until the operator acts.
+        if (!refusal.is_null())
+            continue;
+        // Every member broke at once: nobody is replaced, nobody is blamed. The caller asks the
+        // check address directly; only its answer can tell a dead proxy from a dead service.
+        if (groupDown) { // calls fail on every member, whatever its proxy says
+            for (auto &member : state.members) {
+                if (!member.active() || member.health.frozen())
+                    continue;
+                member.upstreamDown = true;
+                member.recheck = false;
+                changed = true;
+            }
+            continue;
+        }
+        // Every member lost its way out at once: a proxy proven dead is still replaced; the rest wait.
+        for (auto &member : state.members) {
+            if (!member.active() || member.health.frozen() || !lostProxy(state.fleet, member, proxies) ||
+                provenDead(member, proxies, facts))
+                continue;
+            member.upstreamDown = true;
+            member.recheck = false;
+            changed = true;
+        }
         // A successor joins the list at once, so the hourly limit and the proxy choice of
         // the next one account for it. Appending moves members: address them by position.
         for (std::size_t i = 0, existing = state.members.size(); i < existing; ++i) {
@@ -225,7 +367,26 @@ bool replaceMembers(std::map<std::string, FleetState> &fleets, const std::vector
             member.recheck = member.upstreamDown = false;
             if (!member.active())
                 continue;
-            if (member.health.frozen()) { // never replaced or moved while refused upstream
+            const auto refused = member.health.frozen();
+            if (replaceRefusals && refused) {
+                // Its successor serves only after the wait; auth has no wait to inherit.
+                if (member.health.circuit != "cooldown" || member.health.until <= facts.at) {
+                    std::string proxy;
+                    if (!successorOf(state, member.id) && allowanceLeft(state, recovery, facts.at) &&
+                        attemptAllowed(state, recovery, facts) &&
+                        freeProxy(fleets, state.fleet, proxies, member.avoid, proxy)) {
+                        auto next = newMember(member.index);
+                        next.name = member.name;
+                        next.standby = true;
+                        next.replaces = member.id;
+                        next.proxy = proxy;
+                        state.members.push_back(std::move(next)); // `member` is not used after this
+                    }
+                    changed = true;
+                }
+                continue;
+            }
+            if (refused) { // never replaced or moved while refused upstream
                 for (auto &other : state.members)
                     if (other.standby && other.replaces == member.id) {
                         other.standby = false;
@@ -270,13 +431,23 @@ bool replaceMembers(std::map<std::string, FleetState> &fleets, const std::vector
     return changed;
 }
 
-bool promote(FleetState &state, const std::set<std::string> &ready, Tick at) {
+// A refused member keeps its place: in wait mode until the user acts; in replace mode a 429
+// window elapses before the successor serves, while an auth pause is replaced at once.
+bool waitsBeforeSwap(const FleetState &state, const Member &member, Tick at, bool replacesRefusals) {
+    if (!member.health.frozen())
+        return false;
+    if (!replacesRefusals)
+        return true;
+    return member.health.circuit == "cooldown" && member.health.until > at;
+}
+
+bool promote(FleetState &state, const std::set<std::string> &ready, Tick at, bool replacesRefusals) {
     bool changed = false;
     for (auto &next : state.members) {
-        if (!next.standby || !next.verified || !ready.contains(next.id))
+        if (!next.standby || !next.verified || !ready.contains(state.fleet.id))
             continue;
         for (auto &old : state.members) {
-            if (old.id != next.replaces || !old.active() || old.health.frozen())
+            if (old.id != next.replaces || !old.active() || waitsBeforeSwap(state, old, at, replacesRefusals))
                 continue;
             next.standby = false;
             old.retiring = true;

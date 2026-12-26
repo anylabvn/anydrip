@@ -24,6 +24,11 @@ MemberRef Reconciler::find(const std::string &memberId) const {
     return {};
 }
 
+const FleetState *Reconciler::fleet(const std::string &fleetId) const {
+    const auto found = fleets.find(fleetId);
+    return found == fleets.end() ? nullptr : &found->second;
+}
+
 std::vector<std::string> Reconciler::routes(const std::string &memberId) const {
     const auto ref = find(memberId);
     return ref ? routesFor(fleets, *ref.fleet, *ref.member, views) : std::vector<std::string>{};
@@ -51,6 +56,24 @@ void Reconciler::blocked(const std::string &memberId) {
 }
 
 void Reconciler::outcome(const std::string &memberId, const OutputOutcome &result) {
+    // Every failed attempt before the final one is blamed on the member that owned it.
+    for (std::size_t i = 0; i + 1 < result.tries.size(); ++i) {
+        const auto &attempt = result.tries[i];
+        if (attempt.member.empty() || attempt.member == memberId)
+            continue;
+        OutputOutcome failed;
+        failed.member = attempt.member;
+        failed.proxy = attempt.proxy;
+        failed.error = attempt.error;
+        failed.status = attempt.status;
+        failed.ms = attempt.ms;
+        failed.established = true; // a completed attempt, not a shielded setup failure
+        blame(attempt.member, failed);
+    }
+    blame(memberId, result);
+}
+
+void Reconciler::blame(const std::string &memberId, const OutputOutcome &result) {
     FleetState *state = nullptr;
     auto *member = memberById(memberId, &state);
     if (!member)
@@ -72,7 +95,8 @@ void Reconciler::outcome(const std::string &memberId, const OutputOutcome &resul
         while (int(samples.size()) > config.latencySamples)
             samples.pop_front();
     }
-    localDue |= effect == HealthEffect::ProviderFailure || effect == HealthEffect::Success;
+    localDue |= effect == HealthEffect::ProviderFailure || effect == HealthEffect::Success ||
+                effect == HealthEffect::Paused || effect == HealthEffect::RateLimited;
     if (before != member->health.circuit) {
         hooks.log("fleet", "member_" + member->health.circuit,
                   {{"fleet", state->fleet.id}, {"provider", memberId}, {"cause", member->health.cause},

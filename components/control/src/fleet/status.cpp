@@ -1,5 +1,6 @@
 #include "anydrip/control/fleet/status.hpp"
 #include "anydrip/control/fleet/binding.hpp"
+#include "anydrip/control/fleet/model.hpp"
 
 namespace anydrip {
 namespace {
@@ -19,11 +20,12 @@ struct MemberView {
 // The contract's short codes; several messages share one.
 std::string shortCode(const std::string &code, const Member &member) {
     static const std::map<std::string, std::string> codes = {
-        {"missing_key", "auth"},        {"auth_failed", "auth"},       {"rate_limited", "rate_limit"},
-        {"provider_cooldown", "errors"}, {"service_down", "outage"},    {"replacement_limit", "limit"},
-        {"no_check_url", "supply"},     {"proxy_not_allowed", "supply"}, {"no_source", "supply"},
-        {"proxy_shortage", "supply"},   {"foreign_connection", "resource"}, {"removing", "provisioning"},
-        {"verifying", "provisioning"},  {"no_models", "provisioning"}, {"provisioning", "provisioning"}};
+        {"missing_key", "auth"},         {"auth_failed", "auth"},       {"auth_refused", "auth"},
+        {"rate_limited", "rate_limit"},  {"provider_cooldown", "errors"}, {"service_down", "outage"},
+        {"outage", "outage"},          {"replacement_limit", "limit"}, {"no_check_url", "supply"},
+        {"no_check_address", "supply"},  {"proxy_not_allowed", "supply"}, {"no_source", "supply"},
+        {"proxy_shortage", "supply"},    {"foreign_connection", "resource"}, {"removing", "provisioning"},
+        {"verifying", "provisioning"},   {"no_models", "provisioning"}, {"provisioning", "provisioning"}};
     if (code == "replacing" || code == "member_stopped")
         return member.failure.empty() ? "provisioning" : member.failure;
     const auto found = codes.find(code);
@@ -98,13 +100,13 @@ MemberView describe(const FleetState &fleetState, const Member &member, const St
     }
     if (fleet.models.empty())
         return {"provisioning",
-                {"no_models", "Nhóm provider chưa chọn mô hình nên chưa vào combo.",
+                {"no_models", "Nhóm provider chưa chọn mô hình nên chưa đăng ký với 9Router.",
                  "Mở nhóm provider, tải danh sách mô hình rồi chọn ít nhất một.", true, 6}};
-    if (!facts.provisioned.contains(member.id) && facts.foreign.contains(member.id))
+    if (!facts.provisioned.contains(fleet.id) && facts.foreign.contains(fleet.id))
         return {"provisioning",
                 {"foreign_connection", "Có kết nối khác đang dùng cấu hình của provider này trong 9Router.",
                  "Gỡ kết nối đó trong 9Router.", true, 6}};
-    if (!facts.provisioned.contains(member.id))
+    if (!facts.provisioned.contains(fleet.id))
         return {"provisioning", {"provisioning", "Đang thiết lập trong 9Router.", "", false, 2}};
     if (!member.verified)
         return {"provisioning",
@@ -117,7 +119,7 @@ MemberView describe(const FleetState &fleetState, const Member &member, const St
 J fleetStatus(const FleetState &state, const StatusFacts &facts, Tick at) {
     J members = J::array();
     Reason top;
-    int ready = 0, desired = 0, waitingProxy = 0, blocked = 0;
+    int ready = 0, desired = 0, waitingProxy = 0, blocked = 0, down = 0;
     for (const auto &member : state.members) {
         const auto view = describe(state, member, facts, at);
         const auto &h = member.health;
@@ -134,7 +136,6 @@ J fleetStatus(const FleetState &state, const StatusFacts &facts, Tick at) {
                            {"nextAttemptAt", view.reason.needsUser ? J(nullptr)
                                              : J(h.circuit == "cooldown" && h.until > at ? h.until : Tick(0))},
                            {"keyEnv", memberKeyEnv(state.fleet, member.index)},
-                           {"connectionId", member.connectionId},
                            {"createdAt", member.createdAt},
                            {"replaces", member.replaces.empty() ? J(nullptr) : J(member.replaces)},
                            {"lastOkAt", h.lastOkAt},
@@ -149,6 +150,31 @@ J fleetStatus(const FleetState &state, const StatusFacts &facts, Tick at) {
         ready += view.state == "ready";
         waitingProxy += view.state == "no_proxy";
         blocked += view.reason.needsUser;
+        down += view.reason.code == "service_down";
+    }
+    const bool allDown = desired && down == desired;
+    // A successor refused for the same reason twice: the operator has to act, not the loop.
+    bool refusedStop = false;
+    if (state.fleet.enabled && ready < desired && facts.recovery.replacesRefusals())
+        if (const J stop = refusalStop(state, facts.recovery, at); !stop.is_null()) {
+            const auto code = str(stop, "code");
+            top = {code,
+                   code == "rate_limit"
+                       ? "Provider thay thế cũng bị dịch vụ AI báo gửi quá nhanh, nên nhóm provider đang dừng."
+                       : "Provider thay thế cũng bị dịch vụ AI từ chối khoá, nên nhóm provider đang dừng.",
+                   "Kiểm tra khoá và hạn mức của dịch vụ AI rồi bấm \"Thử lại ngay\".", true, 11};
+            refusedStop = true;
+        }
+    // Every member failing together is an outage of the AI service or of the check address,
+    // never a reason to replace them: say which one it is and wait.
+    if (desired && !ready && allDown) {
+        if (!facts.probeConfigured && !state.fleet.direct())
+            top = {"no_check_address",
+                   "Cả nhóm không gọi được dịch vụ AI và chưa có địa chỉ để kiểm tra proxy.",
+                   "Điền \"Địa chỉ dùng để thử proxy\" để phân biệt proxy hỏng với dịch vụ AI đang lỗi.", true, 8};
+        else
+            top = {"outage", "Cả nhóm không gọi được dịch vụ AI, đang chờ dịch vụ trả lời lại.",
+                   "Không cần làm gì; kiểm tra dịch vụ AI nếu tình trạng kéo dài.", false, 6};
     }
     // A failing 9Router explains everything that is not ready yet.
     if (ready < desired && state.fleet.enabled) {
@@ -163,11 +189,13 @@ J fleetStatus(const FleetState &state, const StatusFacts &facts, Tick at) {
     std::string phase;
     if (!state.fleet.enabled)
         phase = "paused";
+    else if (refusedStop) // the same refusal twice: stop for good, not for a while
+        phase = "blocked";
     else if (desired && ready == desired)
         phase = "ready";
     else if (ready)
         phase = "degraded";
-    else if (desired && (blocked == desired || top.rank >= 10))
+    else if (desired && (blocked == desired || top.rank >= 10 || (allDown && !ready)))
         phase = "blocked";
     else if (waitingProxy)
         phase = "supplying";
@@ -179,20 +207,27 @@ J fleetStatus(const FleetState &state, const StatusFacts &facts, Tick at) {
             top = {"removing", "Đang gỡ nhóm provider khỏi 9Router.", "", false, 1};
     }
     J reason = nullptr;
+    J nextAttemptAt = facts.nextAttemptAt;
     if (phase != "ready") {
         if (top.code.empty())
             top = {"provisioning", "Đang thiết lập.", "", false, 0};
         reason = {{"code", top.code}, {"message", top.message}};
         if (!top.action.empty())
             reason["action"] = top.action;
+        // A stopped fleet has no next attempt of its own: the operator has to act first.
+        if (top.needsUser)
+            nextAttemptAt = nullptr;
     }
     J result = state.fleet.json();
     result.update(J{{"phase", phase},
                     {"ready", ready},
                     {"desired", desired},
                     {"reason", reason},
-                    {"nextAttemptAt", facts.nextAttemptAt},
+                    {"nextAttemptAt", nextAttemptAt},
                     {"removing", state.removing},
+                    {"provider", {{"name", state.fleet.name},
+                                  {"baseUrl", facts.providerBaseUrl},
+                                  {"registered", facts.provisioned.contains(state.fleet.id)}}},
                     {"replacements", state.replacements},
                     {"members", members}});
     return result;

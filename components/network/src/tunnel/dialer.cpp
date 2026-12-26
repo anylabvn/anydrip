@@ -53,6 +53,7 @@ std::shared_ptr<ProxyRelay::State::Tunnel> ProxyRelay::State::open(
     t->authority = authority;
     t->destination = destination;
     t->started = now();
+    t->dialMs = timeoutMs;
     t->easy = curl_easy_init();
     if (!t->easy) {
         routes.release(t->claim);
@@ -107,15 +108,22 @@ void ProxyRelay::State::dialed(std::uint64_t id, CURLcode code) {
     auto &dials = t->warmAttempt ? metrics.background : metrics.foreground;
     t->setupFinished = true;
     if (code != CURLE_OK) {
-        // Never expose curl's diagnostic text: it can contain proxy credentials.
-        const auto error = code == CURLE_OPERATION_TIMEDOUT      ? "connect_timeout"
-                           : code == CURLE_COULDNT_RESOLVE_PROXY ? "proxy_resolve_failed"
-                           : code == CURLE_COULDNT_CONNECT       ? "proxy_connect_failed"
-                                                                 : "connect_failed";
-        ++dials.failed;
-        failure(t, error);
         const auto owner = t->session;
-        closeTunnel(id);
+        // A timeout with a shortened timeout is the session budget ending the dial, not the proxy
+        // failing it: the route keeps its record.
+        if (code == CURLE_OPERATION_TIMEDOUT && t->dialMs < cfg.connectMs) {
+            ++dials.cancelled;
+            closeTunnel(id, "setup_timeout");
+        } else {
+            // Never expose curl's diagnostic text: it can contain proxy credentials.
+            const auto error = code == CURLE_OPERATION_TIMEDOUT      ? "connect_timeout"
+                               : code == CURLE_COULDNT_RESOLVE_PROXY ? "proxy_resolve_failed"
+                               : code == CURLE_COULDNT_CONNECT       ? "proxy_connect_failed"
+                                                                     : "connect_failed";
+            ++dials.failed;
+            failure(t, error);
+            closeTunnel(id);
+        }
         if (!owner)
             return reconcile();
         if (const auto s = sessions.find(owner); s != sessions.end())
@@ -144,6 +152,12 @@ void ProxyRelay::State::dialed(std::uint64_t id, CURLcode code) {
     validateWarm(t);
 }
 
+bool ProxyRelay::State::exhausted(const Tunnel &t) const {
+    // The dial must have been allowed the full connect timeout, and must have used it. A shorter
+    // timeout means the session budget ended it, not the proxy.
+    return t.dialMs >= cfg.connectMs && now() - t.started >= Tick(t.dialMs);
+}
+
 void ProxyRelay::State::failure(const std::shared_ptr<Tunnel> &t, const std::string &error) {
     routes.failed(t->claim, error);
     const auto elapsed = now() - t->started;
@@ -155,11 +169,11 @@ void ProxyRelay::State::failure(const std::shared_ptr<Tunnel> &t, const std::str
 }
 
 // A standby tunnel that no longer passes the liveness check: expired or closed by the far side.
+// Nothing was carried on it, so it is replaced, not blamed: warmth is an optimization of a route that is
+// still healthy, and pausing that route would make the next request pay for the proxy's idle policy.
 void ProxyRelay::State::retireDead(const std::shared_ptr<Tunnel> &t) {
     const bool expired = now() - t->readyAt >= cfg.standbyTtlMs;
-    if (!expired)
-        failure(t, "warm_closed");
-    closeTunnel(t->id, expired ? "ttl" : "dead");
+    closeTunnel(t->id, expired ? "ttl" : "warm_closed");
 }
 
 void ProxyRelay::State::closeTunnel(std::uint64_t id, const std::string &cause) {

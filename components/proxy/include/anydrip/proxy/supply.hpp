@@ -63,7 +63,9 @@ class Supply {
     ProxyPolicy policy() const;
     void persist(const ProxyRecord &record);
     void persistSource(const std::string &name);
-    int ingest(const std::string &text, const std::string &source, const std::string &scheme, bool local);
+    // local: an entry typed in by hand; loopback: a trusted loopback source may list them.
+    int ingest(const std::string &text, const std::string &source, const std::string &scheme, bool local,
+               bool loopback = false);
     bool makeRoom();
     void fetchDue();
     void fetchFinished(const std::string &name, const std::string &revision, std::string data, std::string error);

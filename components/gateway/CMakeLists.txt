@@ -6,6 +6,7 @@ add_library(anydrip_gateway STATIC
   src/exchange.cpp
   src/limits.cpp
   src/inspect/classify.cpp
+  src/inspect/body.cpp
   src/inspect/json_check.cpp
   src/inspect/sse_events.cpp
   src/input/config.cpp

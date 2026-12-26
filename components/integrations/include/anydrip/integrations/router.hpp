@@ -19,11 +19,10 @@ struct RouterClient {
 
 // What the reconciler needs to see, read in one pass.
 struct RouterSnapshot {
-    J nodes = J::array(), connections = J::array(), combos = J::array();
-    J strategies = J::object(); // settings.comboStrategies
+    J nodes = J::array(), connections = J::array();
 };
 RouterSnapshot observe(const RouterClient &router);
 
-// Read-only view for the console: action status|providers|combos|models.
+// Read-only view for the console: action status|providers|models.
 J routerView(const RouterClient &router, const J &query);
 } // namespace anydrip

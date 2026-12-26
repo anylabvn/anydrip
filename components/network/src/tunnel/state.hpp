@@ -45,7 +45,7 @@ struct ProxyRelay::State : std::enable_shared_from_this<ProxyRelay::State> {
         tcp::socket socket;
         asio::steady_timer retry;
         Tick started = 0, readyAt = 0;
-        int retryDelay = 0;
+        int retryDelay = 0, dialMs = 0; // dialMs: the timeout this dial was actually given
         bool ready = false, readWait = false, writeWait = false, writing = false, retrying = false,
              sendClosed = false, remoteEof = false, clientSendClosed = false, validating = false,
              setupFinished = false, warmAttempt = false;
@@ -101,6 +101,9 @@ struct ProxyRelay::State : std::enable_shared_from_this<ProxyRelay::State> {
     std::shared_ptr<Tunnel> open(const RouteLease &, const std::string &proxy, const std::string &authority,
                                  const std::string &destination, std::uint64_t session, int timeoutMs);
     void dialed(std::uint64_t, CURLcode);
+    // True only for a dial that was given the full connect timeout and ran out of it: a dial shortened
+    // by the session budget, or cut while it was still starting, is not evidence against the proxy.
+    bool exhausted(const Tunnel &) const;
     void failure(const std::shared_ptr<Tunnel> &, const std::string &error);
     void closeTunnel(std::uint64_t, const std::string &cause = {});
     void retireDead(const std::shared_ptr<Tunnel> &);

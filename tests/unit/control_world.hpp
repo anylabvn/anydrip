@@ -20,7 +20,6 @@ J fleetBody(int count, const std::string &mode = "exclusive") {
     return {{"id", "f1"},
             {"name", "Lab"},
             {"count", count},
-            {"combo", {{"name", "lab-combo"}}},
             {"upstream", {{"baseUrl", "http://127.0.0.1:9/v1"}, {"keyEnv", "ANYDRIP_KEY_LAB"},
                           {"models", J::array({"m1"})}}},
             {"proxy", {{"mode", mode}}}};
@@ -56,61 +55,53 @@ struct Router9 {
         case Kind::UpdateConnection: update(state.connections, action.id, body); break;
         case Kind::DeleteConnection: erase(state.connections, action.id); break;
         case Kind::DeleteNode: erase(state.nodes, action.id); break;
-        case Kind::CreateCombo: create(state.combos, body); break;
-        case Kind::UpdateCombo: update(state.combos, action.id, body); break;
-        case Kind::DeleteCombo: erase(state.combos, action.id); break;
-        case Kind::SetStrategy:
-            if (body.contains("value"))
-                state.strategies[action.owner]["fallbackStrategy"] = body["value"];
-            else if (body.value("dropEntry", false))
-                state.strategies.erase(action.owner);
-            else
-                state.strategies[action.owner].erase("fallbackStrategy");
-            break;
         }
     }
 };
 
 struct World {
     Fleets fleets;
-    Ledgers ledgers;
     Router9 router;
     std::set<std::string> noKey;
 
     FleetState &add(int count, const std::string &mode = "exclusive") {
         auto &state = fleets["f1"];
         state.fleet = parseFleet(fleetBody(count, mode), defaults());
+        state.credential = newRelayCredential();
         syncMembers(state);
         return state;
     }
     // One observe -> plan step, with the bookkeeping the executor does.
     RemotePlan plan() {
-        PlanInput input{fleets, router.state, bridge, {}, {}, {}, {}};
-        for (const auto &[_, state] : fleets)
+        PlanInput input{fleets, router.state, bridge, {}, {}, {}};
+        for (const auto &[id, state] : fleets) {
+            bool key = false, open = false;
             for (const auto &member : state.members) {
-                if (!noKey.contains(member.id))
-                    input.keyPresent.insert(member.id);
-                if (state.fleet.direct() || !member.proxy.empty())
-                    input.routable.insert(member.id);
+                if (!member.active())
+                    continue;
+                key |= !noKey.contains(member.id);
+                open |= state.fleet.direct() || !member.proxy.empty();
             }
-        auto result = planRemote(input, ledgers);
-        for (auto &[_, state] : fleets) {
-            for (auto &member : state.members)
-                if (const auto seen = result.observed.find(member.id); seen != result.observed.end())
-                    std::tie(member.nodeId, member.connectionId) = seen->second;
-            std::erase_if(state.members,
-                          [&](const Member &m) { return m.retiring && result.removed.contains(m.id); });
+            if (key)
+                input.keyPresent.insert(id);
+            if (open)
+                input.routable.insert(id);
         }
-        for (const auto &name : result.releasedCombos)
-            ledgers.erase(name);
+        auto result = planRemote(input);
+        for (auto &[id, state] : fleets) {
+            if (const auto seen = result.observed.find(id); seen != result.observed.end())
+                std::tie(state.nodeId, state.connectionId) = seen->second;
+            std::erase_if(state.members, [](const Member &m) { return m.retiring; });
+        }
         return result;
     }
-    // Stands for the probe call: the AI service answered each settled member.
+    // Stands for the probe call: the AI service answered the fleet's provider.
     void verify(const std::set<std::string> &ready) {
-        for (auto &[_, state] : fleets)
-            for (auto &member : state.members)
-                if (ready.contains(member.id))
-                    member.verified = true;
+        for (auto &[id, state] : fleets)
+            if (ready.contains(id))
+                for (auto &member : state.members)
+                    if (!member.retiring)
+                        member.verified = true;
     }
     // Returns the number of actions executed until nothing is left to do.
     int converge() {
@@ -127,12 +118,6 @@ struct World {
         }
         CHECK(!"planner did not converge");
         return total;
-    }
-    J combo() {
-        for (const auto &row : router.state.combos)
-            if (row["name"] == "lab-combo")
-                return row["models"];
-        return J::array();
     }
 };
 

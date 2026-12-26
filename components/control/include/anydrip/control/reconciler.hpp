@@ -18,8 +18,12 @@ struct ReconcilerConfig {
 struct ReconcilerHooks {
     std::function<void(std::function<void()>)> post; // back to the owning thread
     std::function<void(std::string area, std::string event, J meta)> log;
-    // Calls GET /bridge/<member>/v1/models like 9Router would; the answer arrives as an outcome.
-    std::function<void(std::string memberId, std::string header)> probe;
+    // Calls GET /bridge/<fleet>/v1/models like 9Router would, naming the member to prove; the
+    // answer arrives as an outcome attributed to that member.
+    std::function<void(std::string fleetId, std::string memberId, std::string header)> probe;
+    // Calls proxy.checkUrl with no proxy and no fleet traffic; the answer decides whether the
+    // service or the proxies are down. Runs on a worker, never on the owning thread.
+    std::function<void(std::function<void(bool reachable)>)> checkUrl;
 };
 
 struct MemberRef {
@@ -50,9 +54,9 @@ class Reconciler {
     J setEnabled(const std::string &id, bool enabled);
     J retry(const std::string &id);
     void adopt(FleetState state); // migration of stored data
-    void adoptCombos(const J &journal, const std::set<std::string> &memberIds);
 
     // Traffic.
+    const FleetState *fleet(const std::string &fleetId) const;
     MemberRef find(const std::string &memberId) const;
     std::vector<std::string> routes(const std::string &memberId) const;
     bool stopped(const std::string &memberId) const; // broken and waiting for the operator
@@ -73,17 +77,23 @@ class Reconciler {
     void observeRemote();
     void planned(int status, const std::string &error, std::shared_ptr<const RouterSnapshot> seen);
     void applied(std::shared_ptr<Job> job);
+    void applyRemote(std::shared_ptr<Job> job); // the writes, on the remote worker
     void verify();
     void verifyMembers(const std::set<std::string> &ready);
+    void blame(const std::string &memberId, const OutputOutcome &result);
     bool takeProof(FleetState &state, Member &member, const OutputOutcome &outcome);
     void finishRemovals(const RemotePlan &plan);
     void backOff();
-    // Runs one half of a cycle; whatever it throws, the loop stays alive and retries.
+    void askCheckAddress(); // on the remote worker; the answer returns to the owning thread
+    // Runs one half of a cycle; whatever it throws, the loop stays alive and retries. A step
+    // that throws must not leave `busy` set, or nothing would ever be observed again.
     template <class Step> void finishStep(Step step) {
         try {
             step();
         } catch (const std::exception &error) {
             stepFailed(error.what());
+        } catch (...) {
+            stepFailed("Lỗi không xác định khi cập nhật nhóm provider.");
         }
     }
     void stepFailed(const std::string &error);
@@ -92,7 +102,6 @@ class Reconciler {
     FleetState &required(const std::string &id);
     Member *memberById(const std::string &memberId, FleetState **fleet = nullptr);
     void persist(const FleetState &state);
-    void persistLedgers();
     void changedByUser(FleetState &state);
     std::set<std::string> suspendedMembers() const;
 
@@ -102,19 +111,19 @@ class Reconciler {
     ReconcilerHooks hooks;
     ReconcilerConfig config;
     Fleets fleets;
-    Ledgers ledgers;
     std::vector<ProxyView> views;   // supply as of the last local pass
     std::set<std::string> routable; // members that had a way out at that pass
     std::unique_ptr<asio::thread_pool> remote;
     std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
-    std::set<std::string> provisioned, foreign;
-    std::map<std::string, Tick> verifyAfter; // member -> earliest next probe
-    std::map<std::string, std::size_t> appliedKeys; // member -> hash of the key written this run
-    std::map<std::string, int> writeErrors;         // member -> consecutive rejected writes
+    std::set<std::string> provisioned, foreign; // fleet ids
+    std::map<std::string, Tick> verifyAfter; // fleet -> earliest next probe
+    std::map<std::string, std::size_t> appliedKeys; // fleet -> hash of the credential written this run
+    std::map<std::string, int> writeErrors;         // fleet -> consecutive rejected writes
     std::map<std::string, std::deque<Tick>> latencies;
     int routerStatus = -1, chained = 0;
     std::string routerError;
     Tick nextRemote = 0, nextLocal = 0, nextVerify = 0, backoff = 0;
-    bool busy = false, localDue = true, remoteDue = true, observed = false;
+    bool busy = false, localDue = true, remoteDue = true, observed = false, askedCheck = false;
+    CheckAddress checkAddress = CheckAddress::Unknown;
 };
 } // namespace anydrip

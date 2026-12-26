@@ -123,6 +123,27 @@ void inspection() {
     require(endpoint("http://a:b@1.1.1.1:88").empty());
     require(retryAfter("10") == 10000);
     require(retryable("http_503") && !retryable("http_401"));
+    // The ceiling is the schema's own maximum for the wait it configures, not a number in the code.
+    const auto wait = std::find_if(Settings::schema()["settings"].begin(), Settings::schema()["settings"].end(),
+                                   [](const J &spec) { return str(spec, "key") == "fleet.rateLimitWaitSec"; });
+    require(wait != Settings::schema()["settings"].end(), "The wait ceiling comes from the schema");
+    const auto ceiling = Tick((*wait)["max"].get<int>()) * 1000;
+    require(retryAfter("999999999") == ceiling, "Retry-After is clamped to the longest configured wait");
+    require(retryAfter("999999999999999999999") == ceiling, "An out-of-range Retry-After is the same clamp");
+    require(retryAfter("30") == 30000, "A wait inside the ceiling is honoured exactly");
+
+    // A body nested deeper than the parse limit is refused, never stacked: the reviewer's 12,000 levels
+    // used to overflow the stack before any caller could answer.
+    const std::string deep = R"({"error":)" + std::string(std::size_t(parseDepthLimit()) + 1, '[') +
+                             std::string(std::size_t(parseDepthLimit()) + 1, ']') + "}";
+    require(parseBody(deep).is_discarded(), "A too-deep body is refused");
+    require(validateJson(deep, "/v1/chat/completions") == "invalid_json", "A too-deep body is invalid_json");
+    require(appError(parseBody(deep)).empty(), "A refused body is not classified");
+    Events deepStream(4096);
+    deepStream.feed("data: " + deep + "\n\n");
+    require(deepStream.error == "invalid_sse", "A too-deep event is invalid_sse");
+    require(!parseBody(R"({"a":[[[["ok"]]]]})").is_discarded(), "Ordinary nesting still parses");
+    require(parseBody(R"({"a":"]"})").is_object(), "A bracket inside a string is not nesting");
     require(validateJson(R"({"error":{"type":"authentication_error"}})", "") == "auth");
     require(validateJson(
                 R"({"choices":[{"message":{"tool_calls":[{"function":{"name":"go","arguments":"{"}}]},"finish_reason":"tool_calls"}]})",
@@ -227,10 +248,13 @@ void queuedCancellation() {
 OutputTarget unitTarget(const std::string &url) {
     OutputTarget target;
     target.fleet = "fleet-unit";
-    target.provider = "member-unit";
-    target.url = url;
-    target.credential = "unit-key";
+    target.provider = "fleet-unit";
     target.proxyRequired = false;
+    OutputCandidate candidate;
+    candidate.member = "member-unit";
+    candidate.url = url;
+    candidate.credential = "unit-key";
+    target.candidates.push_back(std::move(candidate));
     return target;
 }
 
@@ -246,18 +270,18 @@ void preadmission() {
     auto closed = detached(io);
     closed->closed = true;
     auto target = unitTarget("http://127.0.0.1:1/models");
-    target.transportProxy = "http://lease:secret@127.0.0.1:1";
+    target.candidates[0].transportProxy = "http://lease:secret@127.0.0.1:1";
     gateway.forward(closed, target, record);
     require(completions == 1 && outcome.cancelled && outcome.status == 499 && outcome.shielded &&
             !outcome.established && !outcome.proxyFailure);
-    target.credential = "bad key";
+    target.candidates[0].credential = "bad key";
     gateway.forward(detached(io), target, record);
     require(completions == 2 && outcome.status == 503 && outcome.error == "provider_unavailable" &&
             outcome.shielded && !outcome.established && !outcome.proxyFailure && !outcome.committed);
     target = unitTarget("http://127.0.0.1:1/models");
     target.proxyRequired = true;
     gateway.forward(detached(io), target, record);
-    require(completions == 3 && outcome.error == "proxy_unavailable",
+    require(completions == 3 && outcome.error == "proxy_unavailable" && outcome.attempts == 0,
             "A fleet that requires a proxy must never fall back to a direct call");
     require(gateway.stats()["output"]["http"]["totals"]["attempts"] == 0,
             "Preadmission completion must not count a transport attempt");
@@ -319,9 +343,9 @@ void runningDestruction() {
         require(stats["output"]["http"]["totals"]["attempts"] == 1 && stats["output"]["http"]["active"] == 1);
         require(stats["input"]["totals"]["received"] == 0 && stats["input"]["rate"]["rpm"] == 0);
     }
-    require(completions == 1 && outcome.provider == "member-unit" && outcome.fleet == "fleet-unit" &&
-            outcome.cancelled && outcome.error == "cancelled" && !outcome.proxyFailure && outcome.status == 499 &&
-            !outcome.shielded && !outcome.established);
+    require(completions == 1 && outcome.provider == "fleet-unit" && outcome.member == "member-unit" &&
+            outcome.fleet == "fleet-unit" && outcome.cancelled && outcome.error == "cancelled" &&
+            !outcome.proxyFailure && outcome.status == 499 && !outcome.shielded && !outcome.established);
 }
 
 // Whole chain on loopback: admission, live reconfiguration, one retry, trace spans and series.
@@ -377,8 +401,8 @@ void loopbackChain() {
     int completions = 0;
     Server bridge(io, "127.0.0.1", 0, 64, HttpLimits::from(Settings::defaults()), [&](Peer c) {
         auto target = unitTarget(provider.url() + "/v1/chat/completions");
-        target.identity = {{"X-Unit-Client", "server-value"}};
-        target.userAgent = "unit-agent/1";
+        target.candidates[0].identity = {{"X-Unit-Client", "server-value"}};
+        target.candidates[0].userAgent = "unit-agent/1";
         target.inputModels = {"combo-a"};
         gateway.forward(c, target, [&](const OutputOutcome &result) {
             ++completions;
@@ -423,6 +447,155 @@ void loopbackChain() {
     gateway.configure(settingsWith(longer));
     require(gateway.stats()["series"]["points"].empty() && gateway.stats()["series"]["stepSec"] == 2,
             "A new step length must not mix points measured with the old one");
+}
+
+// An upstream that sends response headers and one chunk, then closes without finishing the body.
+struct TruncatingUpstream {
+    tcp::acceptor acceptor;
+    std::shared_ptr<tcp::socket> conn;
+    std::string request;
+    std::array<char, 4096> buf{};
+    int hits = 0;
+    explicit TruncatingUpstream(asio::io_context &io) : acceptor(io, {tcp::v4(), 0}) { accept(); }
+    int port() const { return acceptor.local_endpoint().port(); }
+    void accept() {
+        acceptor.async_accept([this](auto ec, tcp::socket socket) {
+            if (ec)
+                return;
+            ++hits;
+            conn = std::make_shared<tcp::socket>(std::move(socket));
+            read();
+        });
+    }
+    void read() {
+        conn->async_read_some(asio::buffer(buf), [this](auto ec, std::size_t n) {
+            if (ec)
+                return;
+            request.append(buf.data(), n);
+            if (request.find("\r\n\r\n") == std::string::npos)
+                return read();
+            static const std::string reply = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                             "Transfer-Encoding: chunked\r\n\r\n6\r\nhello\n\r\n";
+            asio::async_write(*conn, asio::buffer(reply), [this](auto, auto) {
+                asio::error_code ignored;
+                conn->close(ignored); // no terminating chunk: the stream breaks mid-body
+            });
+        });
+    }
+};
+
+// Candidate failover inside one exchange: a dead route is absorbed, the next member serves.
+void candidateFailover() {
+    asio::io_context io;
+    Upstream provider(io);
+    Gateway gateway(io, deadEndpoint(), settingsWith(), {});
+    OutputOutcome outcome;
+    int completions = 0;
+    const auto record = [&](const OutputOutcome &result) {
+        ++completions;
+        outcome = result;
+    };
+    OutputTarget target;
+    target.fleet = "fleet-unit";
+    target.provider = "fleet-unit";
+    target.proxyRequired = false;
+    OutputCandidate dead;
+    dead.member = "member-dead";
+    dead.url = "http://127.0.0.1:1/v1/chat/completions";
+    dead.credential = "dead-key";
+    OutputCandidate live;
+    live.member = "member-live";
+    live.url = provider.url() + "/v1/chat/completions";
+    live.credential = "live-key";
+    live.identity = {{"X-Unit-Client", "live-client"}};
+    live.userAgent = "live-agent/1";
+    target.candidates = {dead, live};
+    auto peer = detached(io);
+    peer->method = "POST";
+    peer->url = "/v1/chat/completions";
+    peer->body = R"({"model":"m"})";
+    peer->headers = {{"content-type", "application/json"}, {"x-unit-client", "forged"},
+                     {"authorization", "Bearer incoming"}};
+    gateway.forward(peer, target, record);
+    runUntil(io, [&] { return completions == 1; }, "failover to the second candidate");
+    require(outcome.attempts == 2 && outcome.tries.size() == 2, "both candidates are recorded");
+    require(outcome.tries[0].member == "member-dead" && outcome.tries[0].error == "connect",
+            "the first attempt is blamed on its member");
+    require(outcome.tries[1].member == "member-live" && outcome.tries[1].status == 200 &&
+                outcome.tries[1].error.empty(),
+            "the second attempt served");
+    require(outcome.member == "member-live" && outcome.status == 200 && outcome.error.empty(),
+            "the outcome names the member that served");
+    require(provider.seen.size() == 1, "one upstream call");
+    const auto &sent = provider.seen[0];
+    require(header(sent, "authorization") == "Bearer live-key" && header(sent, "x-unit-client") == "live-client" &&
+                header(sent, "user-agent") == "live-agent/1" && header(sent, "cookie").empty(),
+            "identity, credential and user agent come from the serving candidate only");
+
+    // A bad later candidate is skipped with its own attempt; the first candidate is validated up front.
+    OutputTarget skip;
+    skip.fleet = "fleet-unit";
+    skip.provider = "fleet-unit";
+    skip.proxyRequired = false;
+    OutputCandidate bad = live;
+    bad.member = "member-bad";
+    bad.credential = "bad key";
+    OutputCandidate good = live;
+    good.member = "member-good";
+    good.credential = "good-key";
+    good.identity = {{"X-Unit-Client", "good-client"}};
+    skip.candidates = {dead, bad, good};
+    auto second = detached(io);
+    second->method = "POST";
+    second->url = "/v1/chat/completions";
+    second->body = R"({"model":"m"})";
+    second->headers = {{"content-type", "application/json"}};
+    gateway.forward(second, skip, record);
+    runUntil(io, [&] { return completions == 2; }, "skip an invalid later candidate");
+    require(outcome.attempts == 3 && outcome.tries[1].member == "member-bad" &&
+                outcome.tries[1].error == "invalid_candidate" && outcome.member == "member-good" &&
+                outcome.status == 200,
+            "an invalid later candidate is skipped, not fatal");
+    require(header(provider.seen.back(), "authorization") == "Bearer good-key" &&
+                header(provider.seen.back(), "x-unit-client") == "good-client",
+            "the serving candidate supplies its own headers");
+}
+
+// Once any byte reached the client the exchange is never replayed on another member.
+void committedStreamIsNeverReplayed() {
+    asio::io_context io;
+    TruncatingUpstream broken(io);
+    Upstream spare(io);
+    Gateway gateway(io, deadEndpoint(), settingsWith(), {});
+    OutputOutcome outcome;
+    int completions = 0;
+    Server bridge(io, "127.0.0.1", 0, 64, HttpLimits::from(Settings::defaults()), [&](Peer c) {
+        OutputTarget target;
+        target.fleet = "fleet-unit";
+        target.provider = "fleet-unit";
+        target.proxyRequired = false;
+        OutputCandidate first;
+        first.member = "member-broken";
+        first.url = "http://127.0.0.1:" + std::to_string(broken.port()) + "/v1/chat/completions";
+        first.credential = "broken-key";
+        OutputCandidate second;
+        second.member = "member-spare";
+        second.url = spare.url() + "/v1/chat/completions";
+        second.credential = "spare-key";
+        target.candidates = {first, second};
+        gateway.forward(c, target, [&](const OutputOutcome &result) {
+            ++completions;
+            outcome = result;
+        });
+    });
+    Caller caller(io, bridge.acceptor.local_endpoint().port(), "POST", "/", R"({"model":"m"})");
+    runUntil(io, [&] { return caller.closed && completions == 1; }, "truncated stream");
+    require(broken.hits == 1 && spare.seen.empty(), "a committed stream is never replayed on another candidate");
+    require(outcome.attempts == 1 && outcome.committed && outcome.member == "member-broken" &&
+                (outcome.error == "truncated" || outcome.error == "reset"),
+            "the broken stream is reported against the member that served it");
+    require(caller.reply.find(" 200 ") != std::string::npos && caller.reply.find("0\r\n\r\n") == std::string::npos,
+            "the client sees the stream abort, not a completed body");
 }
 
 // A single in-flight input request is the only permitted basis for an inferred link.
@@ -471,6 +644,8 @@ int main() {
         boundedAdmission();
         runningDestruction();
         loopbackChain();
+        candidateFailover();
+        committedStreamIsNeverReplayed();
         inferredCorrelation();
     } catch (const std::exception &e) {
         std::cerr << "unit failed: " << e.what() << '\n';

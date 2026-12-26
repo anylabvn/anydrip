@@ -37,10 +37,6 @@ RouterSnapshot observe(const RouterClient &router) {
     RouterSnapshot seen;
     seen.nodes = list("provider-nodes", "nodes");
     seen.connections = list("providers", "connections");
-    seen.combos = list("combos", "combos");
-    seen.strategies = router.call("GET", "settings").value("comboStrategies", J::object());
-    if (!seen.strategies.is_object())
-        throw RouterError(200, "Cấu hình comboStrategies của 9Router không hợp lệ.");
     return seen;
 }
 } // namespace anydrip

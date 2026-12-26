@@ -96,7 +96,7 @@ void InputRelay::expire(Tick t) {
         }
         // Another attempt may have extended the provider cooldown. Never wait for a slot that
         // is already known to lie outside this client's budget.
-        const auto &circuit = windows[r->scopes[3]];
+        const auto &circuit = windows[r->circuit];
         const auto limit = r->tries ? r->deadline : std::min(r->deadline, r->queueUntil);
         if (!r->running && circuit.blocked > t && circuit.blocked >= limit) {
             r->code = circuit.blockedStatus;

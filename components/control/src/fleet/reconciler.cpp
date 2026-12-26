@@ -24,15 +24,18 @@ ReconcilerConfig ReconcilerConfig::from(const Settings &settings, const std::str
 Reconciler::Reconciler(Database &store, Supply &proxies, std::string bridge, ReconcilerHooks callbacks)
     : db(store), supply(proxies), bridgeBase(std::move(bridge)), hooks(std::move(callbacks)),
       remote(std::make_unique<asio::thread_pool>(1)) {
-    const J storedFleets = db.all("fleet:"), storedLedgers = db.get("fleetLedgers");
+    const J storedFleets = db.all("fleet:");
     for (const auto &[id, stored] : storedFleets.items())
         try {
-            fleets.emplace(id, FleetState::from(stored));
+            auto state = FleetState::from(stored);
+            if (state.credential.empty()) { // a fleet stored before the fleet-scoped bridge
+                state.credential = newRelayCredential();
+                db.put("fleet:" + id, state.json());
+            }
+            fleets.emplace(id, std::move(state));
         } catch (const std::exception &) {
             hooks.log("fleet", "stored_fleet_unreadable", {{"fleet", id}, {"level", "error"}});
         }
-    for (const auto &[name, stored] : storedLedgers.items())
-        ledgers.emplace(name, ComboLedger::from(stored));
 }
 
 Reconciler::~Reconciler() { stop(); }
@@ -71,11 +74,24 @@ void Reconciler::local() {
         }
     }
     supply.setNeed(proxyNeed(fleets));
-    if (replaceMembers(fleets, views = supply.views(), {writeErrors, provisioned, epoch(), supply.probeConfigured(), config.backoffMs, config.backoffMaxMs},
-                       config.defaults)) {
+    const auto seen = views = supply.views();
+    ReplaceFacts facts{writeErrors, provisioned, epoch(), supply.probeConfigured(), config.backoffMs,
+                       config.backoffMaxMs, checkAddress};
+    if (replaceMembers(fleets, seen, facts, config.defaults)) {
         changed = true;
         for (const auto &[id, _] : fleets)
             dirty.insert(id);
+    }
+    // Every member of a fleet is down: ask the check address directly, so the next pass can tell
+    // a dead proxy from a dead service instead of replacing a whole group.
+    const bool groupDown = checkAddressNeeded(fleets, seen, config.defaults);
+    if (groupDown && checkAddress != CheckAddress::Reachable && hooks.checkUrl && !askedCheck) {
+        askedCheck = true;
+        askCheckAddress();
+    }
+    if (!groupDown) { // nothing is broken as a group: the next such failure asks the address again
+        checkAddress = CheckAddress::Unknown;
+        askedCheck = false;
     }
     for (const auto &[_, state] : fleets)
         for (const auto &member : state.members)
@@ -114,8 +130,14 @@ void Reconciler::local() {
     }
 }
 
-std::set<std::string> Reconciler::suspendedMembers() const {
-    std::set<std::string> result;
+// Runs the address check on the remote worker; the answer comes back as a control job.
+void Reconciler::askCheckAddress() {
+    hooks.checkUrl([this, post = hooks.post](bool reachable) {
+        post([this, reachable] { checkAddress = reachable ? CheckAddress::Reachable : CheckAddress::Unreachable; });
+    });
+}
+
+std::set<std::string> Reconciler::suspendedMembers() const {    std::set<std::string> result;
     for (const auto &[_, state] : fleets) {
         const bool stop = state.fleet.recovery(config.defaults).onFailure == "stop";
         for (const auto &member : state.members)
@@ -132,7 +154,7 @@ void Reconciler::pulse() {
         local();
     for (const auto &[_, at] : verifyAfter)
         remoteDue |= at && at <= now();
-    if (busy || (fleets.empty() && ledgers.empty()))
+    if (busy || fleets.empty())
         return;
     if (now() < nextRemote && !(remoteDue && !backoff))
         return;

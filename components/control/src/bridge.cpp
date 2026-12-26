@@ -1,10 +1,10 @@
 #include "context.hpp"
 
-// The bridge authenticates calls coming back from 9Router, picks the member's way out
-// and hands the exchange to the output relay.
+// The bridge authenticates calls coming back from 9Router for one fleet, builds the ordered member
+// pool for this request and hands the exchange to the output relay.
 namespace anydrip {
 namespace {
-constexpr std::string_view bridgePrefix = "/bridge/", memberScope = "member-";
+constexpr std::string_view bridgePrefix = "/bridge/", memberScope = "member-", leasePrefix = "fleet-";
 constexpr std::size_t maxBasicHeader = 1024; // our own user name and secret are far shorter
 constexpr Tick msPerSecond = 1000;
 constexpr int routeMissing = 404, forbidden = 403, unavailable = 503;
@@ -44,7 +44,7 @@ std::string basicUser(const std::string &authorization, const std::string &secre
 }
 
 struct Incoming {
-    std::string member, suffix; // suffix: API path below /v1
+    std::string fleet, suffix; // suffix: API path below /v1
     bool versioned = false;
 };
 
@@ -52,19 +52,18 @@ bool parsePath(const std::string &method, const std::string &url, Incoming &out)
     const auto slash = url.find('/', bridgePrefix.size());
     if (slash == std::string::npos)
         return false;
-    out.member = url.substr(bridgePrefix.size(), slash - bridgePrefix.size());
+    out.fleet = url.substr(bridgePrefix.size(), slash - bridgePrefix.size());
     out.suffix = url.substr(slash);
     out.versioned = out.suffix.starts_with("/v1/");
     if (out.versioned)
         out.suffix.erase(0, 3);
     static const std::set<std::string> posts = {"/chat/completions", "/responses", "/messages",
                                                 "/messages/count_tokens", "/embeddings"};
-    return !out.member.empty() && ((method == "GET" && out.suffix == "/models") ||
+    return !out.fleet.empty() && ((method == "GET" && out.suffix == "/models") ||
                                    (method == "POST" && posts.contains(out.suffix)));
 }
 
-std::string selectRoute(ControlContext &c, const MemberRef &ref, const std::vector<std::string> &routes) {
-    const auto &fleet = ref.fleet->fleet;
+std::string selectRoute(ControlContext &c, const Fleet &fleet, const std::vector<std::string> &routes) {
     if (fleet.proxyMode == "round-robin")
         return routes[c.turns[fleet.id]++ % routes.size()];
     if (fleet.proxyMode == "random") {
@@ -74,22 +73,47 @@ std::string selectRoute(ControlContext &c, const MemberRef &ref, const std::vect
     return routes.front();
 }
 
-OutputTarget targetFor(const MemberRef &ref, const Incoming &incoming, const std::string &key) {
-    const auto &fleet = ref.fleet->fleet;
-    const auto &member = *ref.member;
+OutputTarget targetFor(const FleetState &state) {
+    const auto &fleet = state.fleet;
     OutputTarget target;
     target.requestId = uid();
     target.fleet = fleet.id;
-    target.provider = member.id;
-    target.url = fleet.baseUrl + incoming.suffix;
-    target.auth = fleet.kind == "anthropic-compatible" ? OutputTarget::Auth::ApiKey : OutputTarget::Auth::Bearer;
-    target.credential = key;
-    target.identity = {{fleet.clientHeader, member.clientId}, {fleet.machineHeader, member.machineId}};
-    target.userAgent = fleet.userAgent;
+    target.provider = fleet.name;
     target.proxyRequired = !fleet.direct();
-    target.inputModels = memberRefs(fleet, member);
-    target.inputModels.push_back(fleet.combo);
+    for (const auto &model : fleet.models)
+        target.inputModels.push_back(fleet.name + "/" + model);
     return target;
+}
+
+// Members that may serve right now, best first: a fresh member is proven before the ones already
+// verified, then healthier members come first. Paused, cooling, broken and standby members are out.
+// With proveBeforeServing, only a member that answered its own probe serves client traffic.
+std::vector<const Member *> candidatesFor(const FleetState &state, Tick at, bool proveRequired) {
+    const auto &fleet = state.fleet;
+    std::vector<const Member *> pool;
+    for (const auto &member : state.members) {
+        if (!member.active() || member.standby || member.retiring || !member.failure.empty())
+            continue;
+        if (proveRequired && !member.verified)
+            continue;
+        if (member.health.circuit == "paused")
+            continue;
+        if (member.health.circuit == "cooldown" && member.health.until > at)
+            continue;
+        if (!fleet.direct() && !fleet.perRequest() && member.proxy.empty())
+            continue;
+        pool.push_back(&member);
+    }
+    std::stable_sort(pool.begin(), pool.end(), [](const Member *a, const Member *b) {
+        if (a->verified != b->verified)
+            return !a->verified;
+        if (a->health.consecutive != b->health.consecutive)
+            return a->health.consecutive < b->health.consecutive;
+        if (a->health.failures != b->health.failures)
+            return a->health.failures < b->health.failures;
+        return a->index < b->index;
+    });
+    return pool;
 }
 
 // Runs on the control thread; every exit hands the client back to the IO thread.
@@ -103,21 +127,20 @@ void admit(ControlContext &c, const std::weak_ptr<Client> &weak, const Incoming 
                 c.gateway.reject(client, target, reason, status, retryMs);
         });
     };
-    const auto ref = c.reconciler->find(incoming.member);
-    if (!ref) {
+    const auto *state = c.reconciler->fleet(incoming.fleet);
+    if (!state || state->removing) {
         reject({}, "unauthorized", forbidden);
         return;
     }
-    const auto &fleet = ref.fleet->fleet;
-    const auto &member = *ref.member;
-    const auto key = env(memberKeyEnv(fleet, member.index).c_str());
+    const auto &fleet = state->fleet;
     const bool anthropic = fleet.kind == "anthropic-compatible";
     const auto presented = header(peer->headers, anthropic ? "x-api-key" : "authorization");
-    if (key.empty() || !sameSecret(presented, anthropic ? key : "Bearer " + key)) {
+    if (state->credential.empty() ||
+        !sameSecret(presented, anthropic ? state->credential : "Bearer " + state->credential)) {
         reject({}, "unauthorized", forbidden);
         return;
     }
-    auto target = targetFor(ref, incoming, key);
+    auto target = targetFor(*state);
     if (!incoming.versioned && !anthropic) {
         reject(target, "route", routeMissing);
         return;
@@ -127,62 +150,129 @@ void admit(ControlContext &c, const std::weak_ptr<Client> &weak, const Incoming 
         reject(target, "provider_disabled", unavailable);
         return;
     }
-    const auto &health = member.health;
     const Tick at = epoch();
-    if (!member.failure.empty() && c.reconciler->stopped(member.id)) {
-        c.reconciler->blocked(member.id);
-        reject(target, "provider_unavailable", unavailable);
-        return;
+    // A probe names the member it wants to prove (a successor first); ordinary traffic takes the pool.
+    // With proveBeforeServing, unproven members never see client traffic, only their own probe.
+    const bool proveRequired = state->fleet.recovery(FleetDefaults::from(*c.settings)).proveBeforeServing;
+    const auto probeId = header(peer->headers, "x-anydrip-probe");
+    std::vector<const Member *> pool;
+    if (!probeId.empty()) {
+        for (const auto &member : state->members)
+            if (member.id == probeId && !member.retiring && member.failure.empty() &&
+                member.health.circuit == "closed" &&
+                (fleet.direct() || fleet.perRequest() || !member.proxy.empty()))
+                pool.push_back(&member);
+        if (pool.empty())
+            return reject(target, "provider_unavailable", unavailable);
+    } else {
+        pool = candidatesFor(*state, at, proveRequired);
     }
-    if (health.circuit == "paused") {
-        c.reconciler->blocked(member.id);
-        reject(target, "provider_paused", unavailable);
-        return;
-    }
-    if (health.circuit == "cooldown" && health.until > at) {
-        c.reconciler->blocked(member.id);
-        reject(target, "provider_cooldown", unavailable, health.until - at);
-        return;
-    }
-    std::string leaseUser;
-    if (!fleet.direct()) {
-        const auto routes = c.reconciler->routes(member.id);
-        if (routes.empty()) {
-            c.reconciler->blocked(member.id);
-            reject(target, "proxy_unavailable", unavailable);
-            return;
+    if (pool.empty()) {
+        bool active = false, proxy = false, paused = false, broken = false, proving = false;
+        Tick soonest = 0;
+        for (const auto &member : state->members) {
+            if (!member.active() || member.standby || member.retiring)
+                continue;
+            active = true;
+            if (!fleet.direct() && !fleet.perRequest() && member.proxy.empty())
+                continue;
+            proxy = true;
+            if (!member.failure.empty()) {
+                broken = true;
+                continue;
+            }
+            if (proveRequired && !member.verified) {
+                proving = true;
+                continue;
+            }
+            if (member.health.circuit == "paused") {
+                paused = true;
+                continue;
+            }
+            if (member.health.circuit == "cooldown" && member.health.until > at)
+                soonest = soonest ? std::min(soonest, member.health.until) : member.health.until;
         }
-        target.proxy = selectRoute(c, ref, routes);
-        leaseUser = std::string(memberScope) + member.id + "." + std::to_string(ref.fleet->revision) + "." +
-                    target.requestId;
-        target.transportProxy = "http://" + leaseUser + ":" + c.relaySecret + "@127.0.0.1:" +
-                                std::to_string(c.opt.admin);
-        c.leases[leaseUser] = {member.id, target.proxy, "",
-                               now() + c.settings->integer("router.providerCallTimeoutSec") * msPerSecond};
-        c.reconciler->used(member.id, target.proxy);
+        if (!active)
+            return reject(target, "provider_unavailable", unavailable);
+        if (!proxy)
+            return reject(target, "proxy_unavailable", unavailable);
+        if (soonest > at)
+            return reject(target, "provider_cooldown", unavailable, soonest - at);
+        if (paused || broken)
+            return reject(target, broken && !paused ? "provider_unavailable" : "provider_paused", unavailable);
+        if (proving)
+            return reject(target, "provider_proving", unavailable);
+        return reject(target, "provider_unavailable", unavailable);
     }
-    asio::post(c.io, [&c, weak, target = std::move(target), leaseUser, flag = c.alive] {
+    const auto cap = std::size_t(std::max(1, c.settings->integer("output.candidatesPerRequest")));
+    const auto auth =
+        anthropic ? OutputCandidate::Auth::ApiKey : OutputCandidate::Auth::Bearer;
+    std::vector<std::string> leases;
+    for (const auto *member : pool) {
+        if (target.candidates.size() >= cap)
+            break;
+        const auto key = env(memberKeyEnv(fleet, member->index).c_str());
+        if (key.empty())
+            continue; // a member without its upstream key cannot serve
+        OutputCandidate candidate;
+        candidate.member = member->id;
+        candidate.url = fleet.baseUrl + incoming.suffix;
+        candidate.auth = auth;
+        candidate.credential = key;
+        candidate.identity = {{fleet.clientHeader, member->clientId}, {fleet.machineHeader, member->machineId}};
+        candidate.userAgent = fleet.userAgent;
+        candidate.proxy = member->proxy;
+        if (!fleet.direct()) {
+            const auto routes = c.reconciler->routes(member->id);
+            if (routes.empty())
+                continue;
+            const auto route = selectRoute(c, fleet, routes);
+            candidate.proxy = route;
+            const auto lease = std::string(leasePrefix) + fleet.id + "." + std::to_string(state->revision) + "." +
+                               target.requestId + "." + member->id;
+            candidate.transportProxy = "http://" + lease + ":" + c.relaySecret + "@127.0.0.1:" +
+                                       std::to_string(c.opt.admin);
+            c.leases[lease] = {member->id, route, "",
+                               now() + c.settings->integer("router.providerCallTimeoutSec") * msPerSecond};
+            c.reconciler->used(member->id, route);
+            leases.push_back(lease);
+        }
+        target.candidates.push_back(std::move(candidate));
+    }
+    if (target.candidates.empty()) {
+        for (const auto &lease : leases)
+            c.leases.erase(lease);
+        return reject(target, fleet.direct() ? "provider_unavailable" : "proxy_unavailable", unavailable);
+    }
+    asio::post(c.io, [&c, weak, target = std::move(target), leases = std::move(leases), flag = c.alive] {
         if (!*flag)
             return;
-        auto release = [&c, leaseUser] { c.post([&c, leaseUser] { c.leases.erase(leaseUser); }); };
+        auto release = [&c, leases] {
+            c.post([&c, leases] {
+                for (const auto &lease : leases)
+                    c.leases.erase(lease);
+            });
+        };
         const auto client = weak.lock();
         if (!client) {
             release();
             return;
         }
         const auto correlation = c.gateway.forward(
-            client, target, [&c, leaseUser, member = target.provider, flag](const OutputOutcome &outcome) {
+            client, target, [&c, leases, flag](const OutputOutcome &outcome) {
                 if (*flag)
-                    c.post([&c, leaseUser, member, outcome] {
-                        c.leases.erase(leaseUser);
-                        c.reconciler->outcome(member, outcome);
+                    c.post([&c, leases, outcome] {
+                        for (const auto &lease : leases)
+                            c.leases.erase(lease);
+                        c.reconciler->outcome(outcome.member, outcome);
                     });
             });
         // Queued before any CONNECT for this exchange can be resolved (single control thread).
-        if (!leaseUser.empty())
-            c.post([&c, leaseUser, trace = correlation.trace] {
-                if (const auto lease = c.leases.find(leaseUser); lease != c.leases.end())
-                    lease->second.trace = trace;
+        if (!leases.empty())
+            c.post([&c, leases, trace = correlation.trace] {
+                for (const auto &lease : leases)
+                    if (const auto found = c.leases.find(lease); found != c.leases.end())
+                        found->second.trace = trace;
             });
     });
 }
@@ -191,24 +281,33 @@ RouteLease leaseFor(ControlContext &c, const std::string &authorization, const s
     RouteLease lease;
     lease.denied = "unauthorized";
     const auto user = basicUser(authorization, c.relaySecret);
-    const auto first = user.find('.'), second = first == std::string::npos ? first : user.find('.', first + 1);
-    if (!user.starts_with(memberScope) || second == std::string::npos)
+    if (!user.starts_with(leasePrefix))
         return lease;
-    const auto id = user.substr(memberScope.size(), first - memberScope.size());
-    const auto revision = user.substr(first + 1, second - first - 1);
-    const auto ref = c.reconciler->find(id);
-    if (!ref || std::to_string(ref.fleet->revision) != revision ||
+    const std::string_view body = std::string_view(user).substr(leasePrefix.size());
+    const auto first = body.find('.');
+    const auto second = first == std::string_view::npos ? first : body.find('.', first + 1);
+    const auto third = second == std::string_view::npos ? second : body.find('.', second + 1);
+    if (third == std::string_view::npos)
+        return lease;
+    const auto fleetId = std::string(body.substr(0, first));
+    const auto revision = std::string(body.substr(first + 1, second - first - 1));
+    const auto requestId = std::string(body.substr(second + 1, third - second - 1));
+    const auto memberId = std::string(body.substr(third + 1));
+    const auto active = c.leases.find(user);
+    if (active != c.leases.end() && active->second.member != memberId)
+        return lease;
+    const auto ref = c.reconciler->find(memberId);
+    if (!ref || ref.fleet->fleet.id != fleetId || std::to_string(ref.fleet->revision) != revision ||
         lower(authority) != upstreamAuthority(ref.fleet->fleet.baseUrl))
         return lease;
     const auto &fleet = ref.fleet->fleet;
-    lease.routes = c.reconciler->routes(id);
+    lease.routes = c.reconciler->routes(memberId);
     if (lease.routes.empty()) {
         lease.denied = "proxy_unavailable";
         return lease;
     }
-    const auto active = c.leases.find(user);
     lease.denied.clear();
-    lease.scope = std::string(memberScope) + id;
+    lease.scope = std::string(memberScope) + memberId;
     lease.generation = revision;
     lease.preferred = active != c.leases.end() ? active->second.preferred : ref.member->proxy;
     if (const auto found = std::find(lease.routes.begin(), lease.routes.end(), lease.preferred);
@@ -217,13 +316,13 @@ RouteLease leaseFor(ControlContext &c, const std::string &authorization, const s
     else
         lease.preferred = lease.routes.front();
     if (active != c.leases.end()) {
-        lease.request = user.substr(second + 1);
+        lease.request = requestId;
         lease.trace = active->second.trace;
     }
     lease.exclusive = fleet.exclusive();
     lease.rotate = fleet.perRequest();
     lease.fleet = fleet.id;
-    lease.provider = id;
+    lease.provider = memberId;
     return lease;
 }
 } // namespace
@@ -234,8 +333,16 @@ void serveBridge(ControlContext &c, Peer client) {
         c.gateway.reject(client, {}, "route", routeMissing);
         return;
     }
-    client->expire(c.ioSettings->integer("router.providerCallTimeoutSec"));
-    c.post([&c, weak = std::weak_ptr<Client>(client), incoming] { admit(c, weak, incoming); });
+    // The control thread replaces `settings`; read it there and apply the deadline on the IO
+    // thread with that value, so a saved setting never races with this connection.
+    c.post([&c, peer = std::weak_ptr<Client>(client), incoming] {
+        const auto seconds = c.settings->integer("router.providerCallTimeoutSec");
+        asio::post(c.io, [peer, seconds, flag = c.alive] {
+            if (auto client = peer.lock(); client && *flag)
+                client->expire(seconds);
+        });
+        admit(c, peer, incoming);
+    });
 }
 
 void resolveRoute(ControlContext &c, std::string authorization, std::string authority, LeaseReady ready) {

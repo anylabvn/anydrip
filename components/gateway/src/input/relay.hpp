@@ -36,7 +36,7 @@ class InputRelay {
 
   private:
     struct Job : Exchange {
-        std::string path, model, harness, provider, group, errorSource;
+        std::string path, model, harness, provider, group, circuit, errorSource;
         std::vector<std::string> scopes;
         Tick birth = now(), firstSent = 0, due = birth, deadline = 0, queueUntil = 0;
         int tries = 0, priority = 0;

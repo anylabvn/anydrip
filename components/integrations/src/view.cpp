@@ -13,8 +13,7 @@ J status(const RouterClient &router) {
     J result = {{"reachable", true}, {"authenticated", true}, {"version", nullptr}, {"routing", J::object()}};
     try {
         const J settings = router.call("GET", "settings");
-        for (auto key : {"comboStrategy", "fallbackStrategy", "comboStrategies", "providerStrategies",
-                         "comboStickyRoundRobinLimit", "stickyRoundRobinLimit", "requestTimeout", "retryCount"})
+        for (auto key : {"requestTimeout", "retryCount"})
             if (settings.contains(key))
                 result["routing"][key] = settings[key];
     } catch (const RouterError &error) {
@@ -38,11 +37,6 @@ J routerView(const RouterClient &router, const J &query) {
     const auto action = str(query, "action", "status"), id = str(query, "id");
     if (action == "status")
         return status(router);
-    if (action == "combos") {
-        J result = router.call("GET", "combos");
-        clean(result);
-        return result;
-    }
     if (action == "providers") {
         J nodes = router.call("GET", "provider-nodes"), connections = router.call("GET", "providers");
         clean(nodes);

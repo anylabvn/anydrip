@@ -28,7 +28,7 @@ struct Gateway::State {
     int stepSec = 0;
     Series series;
     const Tick startedAt = epoch(), started = now();
-    bool stopping = false;
+    bool stopping = false, outputOpen = true;
 
     State(asio::io_context &context, GatewayEndpoint endpoint, const Settings &settings, GatewayHooks hooks)
         : io(context), budget{0, memory(settings)},
@@ -54,7 +54,14 @@ struct Gateway::State {
     }
 
     void checkIdle() {
-        if (stopping && input.idle() && output.idle() && !flush->pending()) {
+        // The output side stays open while the input side still has work: what is queued there still has
+        // to reach 9Router, and 9Router calls back into the output relay. Draining the output first would
+        // refuse exactly those calls.
+        if (stopping && outputOpen && input.idle()) {
+            outputOpen = false;
+            output.beginShutdown();
+        }
+        if (stopping && !outputOpen && input.idle() && output.idle() && !flush->pending()) {
             series.stop();
             io.stop();
         }
@@ -110,7 +117,7 @@ void Gateway::configure(std::shared_ptr<const Settings> settings) {
 void Gateway::beginShutdown() {
     state->stopping = true;
     state->input.beginShutdown();
-    state->output.beginShutdown();
+    // The output relay keeps accepting bridge calls until the input relay is empty; see checkIdle.
     asio::post(state->io, [this] { state->checkIdle(); });
 }
 

@@ -3,6 +3,7 @@ add_library(anydrip_control STATIC
   src/http.cpp
   src/bridge.cpp
   src/probe.cpp
+  src/reachability.cpp
   src/monitor.cpp
   src/migrate.cpp
   src/router_watch.cpp

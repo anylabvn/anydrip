@@ -1,5 +1,4 @@
 #pragma once
-#include "anydrip/core/config.hpp"
 #include "anydrip/network/errors.hpp"
 
 namespace anydrip {

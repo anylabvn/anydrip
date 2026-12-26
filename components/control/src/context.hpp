@@ -24,8 +24,7 @@ struct ControlContext {
     std::unique_ptr<ProxyRelay> relay;                  // IO
     bool relayStopped = false;                          // IO
 
-    SettingsPtr settings;
-    SettingsPtr ioSettings;                             // IO
+    SettingsPtr settings; // control thread: replaced only here, read from a control job
     std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
     std::shared_ptr<std::atomic_int> usableProxies = std::make_shared<std::atomic_int>(0);
     std::string relaySecret;                            // constant after construction
@@ -46,7 +45,9 @@ struct ControlContext {
 void serveBridge(ControlContext &context, Peer client);
 void resolveRoute(ControlContext &context, std::string authorization, std::string authority, LeaseReady ready);
 void relayEvent(ControlContext &context, J event);
-void probeMember(ControlContext &context, std::string memberId, std::string header); // any thread
+void probeMember(ControlContext &context, std::string fleetId, std::string memberId, std::string header); // any thread
+// One direct call to proxy.checkUrl, on a worker; the answer comes back as true when reachable.
+void checkAddress(ControlContext &context, std::function<void(bool)> done);
 
 J monitorSnapshot(ControlContext &context, J gateway, J tunnel); // control thread
 void migrateProfiles(ControlContext &context);

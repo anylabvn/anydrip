@@ -1,4 +1,5 @@
-"""Acceptance 1 and 2: one fleet {count 5, combo, exclusive} becomes five real 9Router providers.
+"""Acceptance 1 and 2: one fleet {count 5, exclusive} becomes one real 9Router provider whose
+bridge serves from a five-member pool.
 
 Setup through the admin API is limited to settings, one trusted proxy source and one fleets/save.
 Every structural claim is read back from 9Router's own API and from the loopback fixtures.
@@ -14,11 +15,14 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fleet_lab import (
-    CLIENT_HEADER, COMBO, FAST, MACHINE_HEADER, MODEL, ROOT, Lab, fleet_body, port_of,
+    CLIENT_HEADER, FAST, FLEET_NAME, MACHINE_HEADER, MODEL, ROOT, Lab, fleet_body, port_of,
 )
 from provider_fixtures import HOST, KEY, expect, url
 
 SETTINGS_FOR_MAIN = {"proxy.admission": "trusted-sources"}
+# The pool keeps its members while the tunnel is under test: errors rebind, never replace.
+HOLD = {"onFailure": "rebind-proxy", "proxyFailures": 100, "replaceAfterFailures": 100,
+        "providerPauseSec": 1}
 
 
 def start_fleet(lab, manual=False):
@@ -33,42 +37,38 @@ def start_fleet(lab, manual=False):
     else:
         lab.publish(lab.proxies)
         lab.save_source("lab", trusted=True)
-    fleet = lab.ctl("fleets", action="save", fleet=fleet_body(lab, count=5))["fleet"]
+    fleet = lab.ctl("fleets", action="save", fleet=fleet_body(lab, count=5, recovery=HOLD))["fleet"]
     return fleet["id"]
 
 
 def assert_members_local(lab, members):
-    """Five distinct proxies, identities, connections and member ids, all from fixtures or the app."""
+    """Five distinct proxies and identities, all from fixtures or the app."""
     expect(len(members) == 5, "exactly five members in fleet status")
     expect(sorted(port_of(m["proxy"]) for m in members) == sorted(p.server_port for p in lab.proxies),
            "five distinct proxies, each one a fixture proxy")
-    for field in ("id", "clientId", "machineId", "connectionId"):
+    for field in ("id", "clientId", "machineId"):
         expect(len({m[field] for m in members}) == 5, f"five distinct {field} values")
     expect(len({m["clientId"] for m in members} | {m["machineId"] for m in members}) == 10,
            "client and machine identities never collide")
 
 
-def assert_nine_router(lab, members):
-    """Read the real 9Router state: providers, nodes and the combo, not AnyDrip's view."""
-    connection_ids = {m["connectionId"] for m in members}
-    connections = [c for c in lab.router("/api/providers")["connections"] if c["id"] in connection_ids]
-    expect(len(connections) == 5, "five 9Router connections for five members")
-    expect(all(c.get("isActive") is True for c in connections), "all five connections active")
-    for c in connections:
-        native = c.get("providerSpecificData") or {}
-        expect(not c.get("proxyPoolId") and not native.get("proxyPoolId")
-               and not native.get("connectionProxyEnabled") and not native.get("connectionProxyUrl"),
-               "connection relies on the AnyDrip bridge, no native double proxy")
-    node_ids = {c["provider"] for c in connections}
-    expect(len(node_ids) == 5, "five distinct 9Router provider nodes")
-    nodes = {n["id"]: n for n in lab.router("/api/provider-nodes")["nodes"] if n["id"] in node_ids}
-    expect(len(nodes) == 5, "every connection has its own node")
-    for node in nodes.values():
-        expect(node["baseUrl"].startswith(f"http://{HOST}:{lab.ports['admin']}/bridge/")
-               and node["baseUrl"].endswith("/v1"), "node points at the AnyDrip output bridge")
-    combo = next(c for c in lab.router("/api/combos")["combos"] if c["name"] == COMBO)
-    expect(sorted(combo["models"]) == sorted(nodes[n]["prefix"] + "/" + MODEL for n in node_ids)
-           and len(combo["models"]) == 5, "combo holds exactly the five members")
+def assert_nine_router(lab, fleet_id):
+    """Read the real 9Router state: one provider per fleet, not AnyDrip's view."""
+    connections = lab.router("/api/providers")["connections"]
+    nodes = lab.router("/api/provider-nodes")["nodes"]
+    expect(len(connections) == 1 and len(nodes) == 1, "one 9Router connection and node for the fleet")
+    connection, node = connections[0], nodes[0]
+    expect(connection.get("isActive") is True, "the fleet connection is active")
+    native = connection.get("providerSpecificData") or {}
+    expect(not connection.get("proxyPoolId") and not native.get("proxyPoolId")
+           and not native.get("connectionProxyEnabled") and not native.get("connectionProxyUrl"),
+           "connection relies on the AnyDrip bridge, no native double proxy")
+    expect(connection["provider"] == node["id"] and connection["name"] == node["name"] == FLEET_NAME,
+           "the provider is named after the fleet")
+    expect(node["prefix"] == FLEET_NAME
+           and node["baseUrl"] == f"http://{HOST}:{lab.ports['admin']}/bridge/{fleet_id}/v1",
+           "node points at the fleet's own bridge path")
+    expect(lab.router("/api/combos")["combos"] == [], "no combo is created")
 
 
 def verify_hop(lab, members, marker):
@@ -86,21 +86,36 @@ def verify_hop(lab, members, marker):
 
 
 def verify_round_robin(lab, key, members):
-    """Two full cycles of the five-member combo; each member answers twice with its own proxy."""
+    """Ten client requests: each is served by one pool member through its own proxy."""
     seen = []
     for n in range(10):
         marker = f"fleet-rr-{n}"
         code, data, _ = lab.chat(key, {"messages": [{"role": "user", "content": marker}]}, timeout=20)
         expect(code == 200 and json.loads(data)["choices"][0]["message"]["content"] == "ok",
-               f"round robin request {n} answered: {code}")
+               f"request {n} answered: {code}")
         seen.append(verify_hop(lab, members, marker))
-    expect(all(seen.count(m["id"]) == 2 for m in members), "two requests per member over two cycles")
+    expect(set(seen) <= {m["id"] for m in members}, "every request came from a pool member")
+
+
+def verify_failover(lab, key, members):
+    """The member whose proxy dies stops being served; the pool answers through another member."""
+    victim = members[0]
+    marker = "fleet-failover-1"
+    kill_proxy = None
+    from fleet_lab import kill_proxy as stop_proxy
+    stop_proxy(lab, port_of(victim["proxy"]))
+    code, data, _ = lab.chat(key, {"messages": [{"role": "user", "content": marker}]}, timeout=30)
+    expect(code == 200 and json.loads(data)["choices"][0]["message"]["content"] == "ok",
+           f"a dead member proxy fails over: {code} {data[:160]!r}")
+    member = verify_hop(lab, [m for m in members if m["id"] != victim["id"]], marker)
+    expect(member != victim["id"], "the dead member's proxy served nothing")
 
 
 def verify_stream(lab, key, members):
     """Streamed response: first token arrives before the upstream finishes (it holds ~2s)."""
     marker = "fleet-stream-1"
-    body = json.dumps({"model": COMBO, "stream": True, "messages": [{"role": "user", "content": marker}]})
+    body = json.dumps({"model": FLEET_NAME + "/" + MODEL, "stream": True,
+                       "messages": [{"role": "user", "content": marker}]})
     conn = http.client.HTTPConnection(HOST, lab.ports["gateway"], timeout=20)
     try:
         started = time.monotonic()
@@ -152,9 +167,11 @@ def run(exe, node, release, manual=False):
         assert_nine_router(lab, members)
         key = lab.inference_key()
         verify_round_robin(lab, key, members)
+        verify_failover(lab, key, members)
         verify_stream(lab, key, members)
         verify_no_secrets(lab, fleet_id, members, [f"fleet-rr-{n}" for n in range(10)] + ["fleet-stream-1"], key)
-        print("PASS fleet_runtime: five providers, five proxies, identities, combo, stream, trace", flush=True)
+        print("PASS fleet_runtime: one provider, five-member pool, identities, failover, stream, trace",
+              flush=True)
 
 
 if __name__ == "__main__":

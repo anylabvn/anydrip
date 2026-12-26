@@ -6,13 +6,15 @@ void OutputRelay::event(const Job &r, const char *phase, const std::string &erro
     if (!wiring.event)
         return;
     const Tick t = now();
+    const auto &candidate = r.candidate();
+    const auto proxy = r.usedProxy();
     J entry = {{"id", r.id}, {"trace", r.correlation.trace}, {"stage", "upstream"}, {"area", "request"},
                {"event", phase}, {"error", safeError(error)}, {"errorSource", r.errorSource},
-               {"harness", "managed-provider"}, {"fleet", r.target.fleet}, {"provider", r.target.provider},
-               {"profileId", r.target.provider}, {"proxy", r.target.proxy.empty() ? "" : "selected"},
+               {"harness", "managed-provider"}, {"fleet", r.target.fleet}, {"provider", candidate.member},
+               {"profileId", candidate.member}, {"proxy", proxy.empty() ? "" : "selected"},
                {"status", r.code}, {"totalMs", t - r.birth}, {"ttfbMs", r.ttfb},
-               {"committed", r.client->sent}, {"shielded", !r.target.transportProxy.empty()},
-               {"established", r.established}};
+               {"committed", r.client->sent}, {"shielded", !candidate.transportProxy.empty()},
+               {"established", r.established}, {"attempts", r.tries.size()}};
     if (r.correlation.inferred)
         entry["match"] = "inferred";
     wiring.event(std::move(entry));
@@ -22,14 +24,15 @@ void OutputRelay::span(const Job &r, Tick ms, const std::string &error) const {
     if (!wiring.span)
         return;
     ms = std::max<Tick>(0, ms);
+    const auto &candidate = r.candidate();
     // Credentials in a proxy URL must never reach a span: keep scheme and host only.
-    std::string proxy = r.target.proxy;
+    std::string proxy = r.usedProxy();
     if (const auto scheme = proxy.find("://"), at = proxy.rfind('@');
         scheme != std::string::npos && at != std::string::npos)
         proxy.erase(scheme + 3, at - scheme - 2);
     wiring.span(Span{r.correlation.trace, "output", "forward", error.empty() ? "ok" : "error", safeError(error),
-                     r.target.fleet, r.target.provider, proxy, r.correlation.inferred ? "inferred" : "",
-                     epoch() - ms, ms, 1}
+                     r.target.fleet, candidate.member, proxy, r.correlation.inferred ? "inferred" : "",
+                     epoch() - ms, ms, int(std::max<std::size_t>(1, r.tries.size()))}
                     .json());
 }
 

@@ -21,6 +21,25 @@ J connectionBody(const ManagedResource &wanted, const std::string &nodeId) {
             {"connectionProxyUrl", ""},    {"connectionNoProxy", "*"},    {"providerSpecificData", data}};
 }
 
+// 9Router may answer a flag as true/false, 1/0 or "true". A value of another kind cannot be
+// compared; rewriting on it would loop on a field 9Router formats its own way, so it counts
+// as a match. Whatever comes in, nothing here throws.
+bool flagReadable(const J &field) {
+    return field.is_boolean() || field.is_number() ||
+           (field.is_string() && std::set<std::string>{"true", "false", "1", "0"}.contains(lower(field.get<std::string>())));
+}
+
+bool flagMatches(const J &field, bool wanted) {
+    if (!flagReadable(field))
+        return true; // unknown, not a mismatch
+    if (field.is_boolean())
+        return field.get<bool>() == wanted;
+    if (field.is_number())
+        return (field.get<double>() != 0.0) == wanted;
+    const auto text = lower(field.get<std::string>());
+    return (text == "true" || text == "1") == wanted;
+}
+
 bool nodeMatches(const J &node, const J &body) {
     return std::all_of(body.items().begin(), body.items().end(), [&](const auto &field) {
         return node.contains(field.key()) && node[field.key()] == field.value();
@@ -31,7 +50,7 @@ bool connectionMatches(const J &connection, const J &body) {
     const J data = connection.value("providerSpecificData", J::object());
     const J &wanted = body["providerSpecificData"];
     return str(connection, "name") == str(body, "name") && str(connection, "provider") == str(body, "provider") &&
-           connection.value("isActive", false) == body["isActive"].get<bool>() &&
+           flagMatches(connection.value("isActive", J()), body["isActive"].get<bool>()) &&
            str(data, "prefix") == str(wanted, "prefix") && str(data, "baseUrl") == str(wanted, "baseUrl") &&
            str(data, "apiType") == str(wanted, "apiType") && !data.value("connectionProxyEnabled", false);
 }
@@ -57,10 +76,6 @@ const char *actionName(Kind kind) {
     case Kind::UpdateConnection: return "update_connection";
     case Kind::DeleteConnection: return "delete_connection";
     case Kind::DeleteNode: return "delete_node";
-    case Kind::CreateCombo: return "create_combo";
-    case Kind::UpdateCombo: return "update_combo";
-    case Kind::DeleteCombo: return "delete_combo";
-    case Kind::SetStrategy: return "set_strategy";
     }
     return "unknown";
 }

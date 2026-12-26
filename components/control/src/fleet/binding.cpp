@@ -12,7 +12,10 @@ bool protocolAllowed(const Fleet &fleet, const std::string &protocol) {
 // A member that is one unit with its proxy (replace/stop) or refused upstream keeps the
 // binding; routing still excludes the proxy. Otherwise a definitely bad proxy is released.
 bool keepBinding(const Fleet &fleet, const Member &member, const Views &views, const Recovery &recovery) {
-    if (member.health.frozen() || (member.established() && recovery.onFailure != "rebind-proxy"))
+    // A refused identity keeps its proxy unless the fleet explicitly replaces refusals.
+    if (member.health.frozen() && !recovery.replacesRefusals())
+        return true;
+    if (member.established() && recovery.onFailure != "rebind-proxy")
         return true;
     const auto found = views.find(member.proxy);
     if (found == views.end() || !protocolAllowed(fleet, found->second->protocol))

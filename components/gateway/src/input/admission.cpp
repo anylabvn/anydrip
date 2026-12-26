@@ -21,7 +21,7 @@ void InputRelay::classify(Job &r) const {
                     tag(agent.substr(0, agent.find_first_of(" /")), "default"));
     if (!c.body.empty() && (lower(header(c.headers, "content-type")).find("json") != std::string::npos ||
                             c.body.front() == '{'))
-        r.model = tag(str(parse(c.body), "model"));
+        r.model = tag(str(parseBody(c.body), "model"));
     if (r.model.empty())
         r.model = "unknown";
     const auto slash = r.model.find('/');
@@ -32,7 +32,10 @@ void InputRelay::classify(Job &r) const {
     r.group = group == cfg.groups.end() ? "default" : group->second;
     const auto priority = cfg.priority.find(r.harness);
     r.priority = priority == cfg.priority.end() ? 0 : priority->second;
-    r.scopes = {"global", "harness:" + r.harness, "model:" + r.model, "provider:" + r.provider, "group:" + r.group};
+    // A name without "/" has no provider to key the circuit by, but one shared "provider:unknown" key
+    // would let a 429 for one model stop every other model. Such a name is keyed by itself.
+    r.circuit = slash == std::string::npos ? "model:" + r.model : "provider:" + r.provider;
+    r.scopes = {"global", "harness:" + r.harness, "model:" + r.model, r.circuit, "group:" + r.group};
 }
 
 void InputRelay::refuse(const Ref &r, int status, const std::string &error, const std::string &reason) {

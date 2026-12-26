@@ -46,7 +46,8 @@ bool Supply::makeRoom() {
     return true;
 }
 
-int Supply::ingest(const std::string &text, const std::string &source, const std::string &scheme, bool local) {
+int Supply::ingest(const std::string &text, const std::string &source, const std::string &scheme, bool local,
+                   bool loopback) {
     require(text.size() <= config.sourceBytes, "Danh sách proxy vượt quá giới hạn kích thước.");
     std::istringstream in(text);
     std::string line;
@@ -55,7 +56,7 @@ int Supply::ingest(const std::string &text, const std::string &source, const std
     db.sql("BEGIN IMMEDIATE");
     try {
         while (std::getline(in, line)) {
-            const auto url = endpoint(line, scheme, local);
+            const auto url = endpoint(line, scheme, local, loopback);
             if (url.empty() || !seen.insert(url).second)
                 continue;
             auto it = records.find(url);
@@ -183,8 +184,11 @@ void Supply::fetchFinished(const std::string &name, const std::string &revision,
         return;
     int found = 0;
     try {
-        if (error.empty())
-            found = ingest(data, name, str(it->second, "protocol", "http"), false);
+        if (error.empty()) {
+            // Only a trusted source whose own address is a literal loopback IP may list loopback proxies.
+            const bool loopback = loopbackSourceAllowed(it->second.value("trusted", false), str(it->second, "url"));
+            found = ingest(data, name, str(it->second, "protocol", "http"), false, loopback);
+        }
     } catch (...) {
         error = "source_rejected";
     }

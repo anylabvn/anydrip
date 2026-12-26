@@ -24,7 +24,7 @@ from provider_fixtures import HOST, KEY, endpoint, expect, request, url
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "org/model/slash"
-COMBO = "lab-combo"
+FLEET_NAME = "Fleet"
 CLIENT_HEADER = "x-anydrip-client-id"
 MACHINE_HEADER = "x-anydrip-machine-id"
 # Fast reconciliation so each scenario fits a CI budget. proxy.reserve 0 keeps phase ready at count.
@@ -255,7 +255,7 @@ class Lab:
 
     def chat(self, key, body, stream=False, timeout=15):
         """Client request through the input relay (gateway port)."""
-        payload = dict(body, model=body.get("model", COMBO), stream=stream)
+        payload = dict(body, model=body.get("model", FLEET_NAME + "/" + MODEL), stream=stream)
         return request(self.ports["gateway"], "/v1/chat/completions", json.dumps(payload).encode(),
                        {"Content-Type": "application/json", "Authorization": "Bearer " + key},
                        timeout=timeout)
@@ -284,9 +284,8 @@ class Lab:
         return hits
 
 
-def fleet_body(lab, count=5, strategy="round-robin", mode="exclusive", **changes):
-    body = {"name": "Fleet", "enabled": True, "count": count,
-            "combo": {"name": COMBO, "strategy": strategy},
+def fleet_body(lab, count=5, mode="exclusive", **changes):
+    body = {"name": FLEET_NAME, "enabled": True, "count": count,
             "upstream": {"kind": "openai-compatible", "apiType": "chat", "baseUrl": url(lab.upstream) + "/v1",
                          "keyEnv": "ANYDRIP_KEY_LAB", "models": [MODEL]},
             "proxy": {"mode": mode, "protocols": ["http"]}}
@@ -314,17 +313,10 @@ def setup(lab, count=5, servers=None, manual=False, settings=None, **changes):
 
 
 def router_view(lab):
-    """9Router's own state, read through its API: connections by id, nodes by id, and the combo."""
+    """9Router's own state, read through its API: connections and nodes by id."""
     connections = {c["id"]: c for c in lab.router("/api/providers")["connections"]}
     nodes = {n["id"]: n for n in lab.router("/api/provider-nodes")["nodes"]}
-    combo = next((c for c in lab.router("/api/combos")["combos"] if c["name"] == COMBO), None)
-    return connections, nodes, combo
-
-
-def ref_of(lab, connection_id):
-    """The combo reference (prefix/model) that a connection is reachable through."""
-    connections, nodes, _ = router_view(lab)
-    return nodes[connections[connection_id]["provider"]]["prefix"] + "/" + MODEL
+    return connections, nodes
 
 
 def kill_proxy(lab, port):

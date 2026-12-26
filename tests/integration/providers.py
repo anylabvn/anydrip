@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -16,7 +17,7 @@ from provider_fixtures import HOST, KEY, endpoint, expect, request, until, url
 
 MODEL = "org/model/slash"
 FAST = {"fleet.backoffMs": 100, "fleet.reconcileSec": 1, "fleet.proxyFailures": 1,
-        "proxy.reserve": 0}
+        "fleet.proxyPauseSec": 2, "proxy.recheckSec": 1, "proxy.reserve": 0}
 
 
 def control(admin, op, **fields):
@@ -40,7 +41,7 @@ def environment(**extra):
 
 
 def spec(upstream, count=5, **changes):
-    body = {"name": "Lab", "count": count, "combo": {"name": "lab-combo"},
+    body = {"name": "Lab", "count": count,
             "upstream": {"kind": "openai-compatible", "apiType": "chat", "baseUrl": url(upstream) + "/v1",
                          "keyEnv": "ANYDRIP_KEY_LAB", "models": [MODEL]},
             "proxy": {"mode": "exclusive"}}
@@ -91,10 +92,16 @@ class Lab:
     def combo(self):
         return next((c["models"] for c in self.rows("combos") if c["name"] == "lab-combo"), [])
 
-    def call(self, member, body=None):
+    def stored(self, key):
+        with contextlib.closing(sqlite3.connect(str(Path(self.folder) / "gateway.sqlite"))) as db:
+            return json.loads(db.execute("SELECT v FROM data WHERE k=?", (key,)).fetchone()[0])
+
+    def call(self, fleet, body=None, member=None):
         payload = json.dumps(dict({"model": MODEL, "messages": []}, **(body or {}))).encode()
-        return request(self.admin, f"/bridge/{member['id']}/v1/chat/completions", payload,
-                       {"Content-Type": "application/json", "Authorization": "Bearer " + KEY})
+        credential = self.stored("fleet:" + fleet["id"])["credential"]
+        probe = {"X-AnyDrip-Probe": member["id"]} if member else {}
+        return request(self.admin, f"/bridge/{fleet['id']}/v1/chat/completions", payload,
+                       {"Content-Type": "application/json", "Authorization": "Bearer " + credential, **probe})
 
     def proxy_of(self, member):
         return next(p for p in self.proxies if url(p) == member["proxy"])
@@ -116,11 +123,18 @@ def one_command_provisioning(exe):
         expect(len({m["proxy"] for m in members}) == 5, "distinct proxies")
         expect(len({m["clientId"] for m in members}) == 5 and len({m["machineId"] for m in members}) == 5,
                "distinct identities")
-        expect(len(t.rows("provider-nodes")) == 5 and len(t.rows("providers")) == 5, "five providers")
-        expect(t.combo()[0] == "mine/a" and len(t.combo()) == 6, "foreign combo member stays first")
-        writes = len(t.router.writes)
+        nodes, connections = t.rows("provider-nodes"), t.rows("providers")
+        expect(len(nodes) == 1 and len(connections) == 1, "one provider per fleet")
+        node, connection = nodes[0], connections[0]
+        expect(node["name"] == "Lab" and node["prefix"] == "Lab" and
+               node["baseUrl"] == f"http://{HOST}:{t.admin}/bridge/{fleet['id']}/v1",
+               "provider is the fleet bridge under the fleet name")
+        expect(connection["provider"] == node["id"] and connection["name"] == "Lab" and
+               connection["apiKey"] == t.stored("fleet:" + fleet["id"])["credential"],
+               "connection carries the fleet relay credential")
+        expect(t.combo() == ["mine/a"], "foreign combo untouched")
         for member in members:
-            expect(t.call(member)[0] == 200, "bridge call")
+            expect(t.call(fleet, member=member)[0] == 200, "bridge call")
             seen = [e for e in t.proxy_of(member).seen if e["path"].endswith("/chat/completions")]
             expect(seen and all(e["headers"]["x-anydrip-client-id"] == member["clientId"] for e in seen),
                    "each identity leaves through its own proxy")
@@ -131,8 +145,7 @@ def one_command_provisioning(exe):
         until(lambda: len(t.fleet()["members"]) == 2, 20)
         shrunk = t.await_phase("ready", 2)
         expect([m["id"] for m in shrunk["members"]] == [m["id"] for m in members[:2]], "scale down keeps others")
-        until(lambda: len(t.rows("providers")) == 2 and len(t.rows("provider-nodes")) == 2 and len(t.combo()) == 3)
-        expect(len(t.router.writes) > writes, "scale down wrote")
+        expect(len(t.rows("providers")) == 1 and len(t.rows("provider-nodes")) == 1, "scale down keeps one provider")
 
         ctl(t.admin, "fleets", action="remove", id=fleet["id"])
         until(lambda: not ctl(t.admin, "fleets")["fleets"], 20)
@@ -158,8 +171,8 @@ def restart_and_partial_failure(exe):
             after = t.await_phase("ready", 3)
             expect([(m["id"], m["clientId"], m["proxy"]) for m in before["members"]] ==
                    [(m["id"], m["clientId"], m["proxy"]) for m in after["members"]], "identities survive restart")
-            expect(len(t.rows("provider-nodes")) == 3 and len(t.rows("providers")) == 3
-                   and len(t.rows("combos")) == 1 and len(t.combo()) == 3, "no duplicates")
+            expect(len(t.rows("provider-nodes")) == 1 and len(t.rows("providers")) == 1
+                   and not t.rows("combos"), "no duplicates")
     print("partial-failure-restart-convergence", flush=True)
 
 
@@ -167,35 +180,48 @@ def refusals_keep_the_member(exe):
     with lab(exe, 4) as t, t.running():
         t.add_proxies(t.proxies)
         t.save(spec(t.upstream, 2))
-        first, second = t.await_phase("ready", 2)["members"]
-        expect(t.call(first, {"status": 401})[0] == 401, "upstream refusal passes through")
-        paused = t.await_phase("degraded", 1)["members"][0]
+        fleet = t.await_phase("ready", 2)
+        first, second = fleet["members"]
+        expect(t.call(fleet, {"status": 401}, member=first)[0] == 401, "upstream refusal passes through")
+        expect(t.call(fleet, member=first)[0] == 503, "refused member is not called again")
+        # With onRefusal=replace, an auth refusal is replaced by a fresh identity and proxy
+        # while the rest of the pool is untouched and keeps serving.
+        successor = until(lambda: next((m for m in t.fleet()["members"]
+                                        if m["replaces"] == first["id"] and not m.get("standby")), None), 30)
+        expect(successor["clientId"] != first["clientId"] and successor["proxy"] != first["proxy"],
+               "an auth refusal is replaced with its own identity and proxy")
+        now = next(m for m in t.fleet()["members"] if m["id"] == second["id"])
+        expect((now["clientId"], now["proxy"]) == (second["clientId"], second["proxy"]),
+               "the other member keeps its identity and proxy")
+        expect(t.call(fleet)[0] == 200, "the rest of the pool keeps serving")
         hits = sum(len(p.seen) for p in t.proxies)
-        expect(t.call(first)[0] == 503, "paused member is not called")
-        expect(t.call(second, {"status": 429, "retryAfter": 120})[0] == 429, "rate limit passes through")
-        expect(t.call(second)[0] == 503, "member waits")
-        fleet = t.fleet()
+        expect(t.call(fleet, {"status": 429, "retryAfter": 120}, member=now)[0] == 429,
+               "rate limit passes through")
+        expect(t.call(fleet, member=now)[0] == 503, "member waits")
         expect(sum(len(p.seen) for p in t.proxies) <= hits + 2, "no retry while refused")
-        expect([(m["id"], m["clientId"], m["proxy"]) for m in fleet["members"]] ==
-               [(m["id"], m["clientId"], m["proxy"]) for m in (first, second)] and not fleet["replacements"],
-               "401 and 429 never create an identity or move the proxy")
-        expect(paused["reason"] and fleet["reason"]["message"], "reasons are reported")
-        ctl(t.admin, "fleets", action="retry", id=fleet["id"])
+        time.sleep(4)  # several reconcile passes
+        current = t.fleet()
+        row = next(m for m in current["members"] if m["id"] == now["id"])
+        expect(row["reasonCode"] == "rate_limit" and
+               not any(r["oldId"] == row["id"] for r in current["replacements"]),
+               "a rate-limited member waits out its window instead of being replaced")
+        expect(current["reason"]["message"], "the fleet explains why it is not serving")
+        ctl(t.admin, "fleets", action="retry", id=current["id"])
         t.await_phase("ready", 2)
-        expect(t.call(first)[0] == 200, "retry restores the same identity")
-    print("auth-pause-rate-limit-wait", flush=True)
+        expect(t.call(fleet, member=row)[0] == 200, "retry restores the same identity")
+    print("auth-replaced-rate-limit-waits", flush=True)
 
 
 def dead_proxy_replaces_member(exe):
     with lab(exe, 4) as t, t.running():
         t.add_proxies(t.proxies[:3])
         t.save(spec(t.upstream, 2))
-        keep, lose = t.await_phase("ready", 2)["members"]
-        position = t.combo().index(next(m for m in t.combo() if lose["id"] in m))
+        fleet = t.await_phase("ready", 2)
+        keep, lose = fleet["members"]
         dead = t.proxy_of(lose)
         dead.shutdown()
         dead.server_close()
-        t.call(lose)
+        t.call(fleet, member=lose)
 
         def replaced():
             fleet = t.fleet()
@@ -206,15 +232,14 @@ def dead_proxy_replaces_member(exe):
         expect(successor["clientId"] != lose["clientId"] and successor["proxy"] != lose["proxy"], "new unit")
         expect(any(m["id"] == keep["id"] and m["proxy"] == keep["proxy"] for m in fleet["members"]),
                "healthy member untouched")
-        until(lambda: len(t.rows("providers")) == 2 and len(t.combo()) == 2, 10)
+        expect(len(t.rows("providers")) == 1 and len(t.rows("provider-nodes")) == 1, "replacement keeps one provider")
         checks = [e for e in t.proxy_of(successor).seen if e["path"].endswith("/v1/models")]
         expect(checks and checks[0]["headers"]["x-anydrip-client-id"] == successor["clientId"],
                "successor is tested through its own proxy and identity before the swap")
-        expect(successor["id"] in t.combo()[position], "successor takes the same combo position")
-        expect(t.call(successor)[0] == 200, "successor serves")
+        expect(t.call(fleet, member=successor)[0] == 200, "successor serves")
 
         ctl(t.admin, "proxies", action="block", ids=[keep["proxy"]])
-        expect(t.call(keep)[0] == 503, "a blocked proxy is never used")
+        expect(t.call(fleet, member=keep)[0] == 503, "a blocked proxy is never used")
     print("proxy-loss-replacement-and-block", flush=True)
 
 

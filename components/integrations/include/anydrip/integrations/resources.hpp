@@ -1,18 +1,14 @@
 #pragma once
 #include "anydrip/integrations/router.hpp"
 
-// 9Router resources owned by the app: one provider node and one connection per member.
+// 9Router resources owned by the app: one provider node and one connection per fleet.
 namespace anydrip {
 struct RouterAction {
-    enum class Kind {
-        CreateNode, UpdateNode, CreateConnection, UpdateConnection, DeleteConnection, DeleteNode,
-        CreateCombo, UpdateCombo, DeleteCombo, SetStrategy
-    };
+    enum class Kind { CreateNode, UpdateNode, CreateConnection, UpdateConnection, DeleteConnection, DeleteNode };
     Kind kind;
-    std::string owner; // member id, or combo name
+    std::string owner; // fleet id
     std::string id;    // remote id, when it exists
     J body = J::object();
-    bool combo() const { return kind >= Kind::CreateCombo; }
 };
 const char *actionName(RouterAction::Kind kind);
 

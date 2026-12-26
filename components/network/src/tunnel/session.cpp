@@ -100,9 +100,15 @@ void ProxyRelay::State::reject(const std::shared_ptr<Session> &s, const std::str
             const auto it = tunnels.find(id);
             if (it == tunnels.end() || it->second->ready)
                 continue;
-            if (!std::exchange(it->second->setupFinished, true))
-                ++(it->second->warmAttempt ? metrics.background : metrics.foreground).failed;
-            failure(it->second, "connect_timeout");
+            const auto t = it->second;
+            if (!std::exchange(t->setupFinished, true))
+                ++(t->warmAttempt ? metrics.background : metrics.foreground).cancelled;
+            // A dial cut off before it used the timeout it was given says nothing about the proxy;
+            // only one that ran out of its own time is evidence against it.
+            if (exhausted(*t))
+                failure(t, "connect_timeout");
+            else
+                closeTunnel(id, "setup_timeout");
         }
     finishSession(s->id, error);
     // No Client write started after takeover, so this rejection is the only response.

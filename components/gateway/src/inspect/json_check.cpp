@@ -1,7 +1,7 @@
 #include "anydrip/gateway/guard.hpp"
 
 namespace anydrip {
-bool argumentsOK(const std::string &s) { return parse(s).is_object(); }
+bool argumentsOK(const std::string &s) { return parseBody(s).is_object(); }
 
 bool completeCalls(const J &list) {
     if (!list.is_array())
@@ -48,7 +48,7 @@ std::string checkChoice(const J &c) {
 std::string validateJson(const std::string &body, const std::string &path) {
     if (trim(body).empty())
         return "empty";
-    const J j = parse(body);
+    const J j = parseBody(body);
     if (j.is_discarded() || j.is_null())
         return "invalid_json";
     if (const auto error = appError(j); !error.empty())

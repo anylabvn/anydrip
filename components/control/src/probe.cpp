@@ -1,6 +1,6 @@
 #include "context.hpp"
 
-// Calls our own bridge exactly as 9Router would, so a new member is proven over its real
+// Calls our own bridge exactly as 9Router would, so the fleet provider is proven over its real
 // path. The reply is only drained: the reconciler learns the result from the outcome.
 namespace anydrip {
 namespace {
@@ -44,10 +44,12 @@ struct Probe : std::enable_shared_from_this<Probe> {
 };
 } // namespace
 
-void probeMember(ControlContext &c, std::string memberId, std::string header) {
+void probeMember(ControlContext &c, std::string fleetId, std::string memberId, std::string header) {
     const int timeout = c.settings->integer("router.providerCallTimeoutSec");
-    auto text = "GET /bridge/" + memberId + "/v1/models HTTP/1.1\r\nHost: 127.0.0.1:" +
-                std::to_string(c.opt.admin) + "\r\n" + header + "\r\nConnection: close\r\n\r\n";
+    auto text = "GET /bridge/" + fleetId + "/v1/models HTTP/1.1\r\nHost: 127.0.0.1:" +
+                std::to_string(c.opt.admin) + "\r\n" + header + "\r\n" +
+                (memberId.empty() ? std::string() : "X-AnyDrip-Probe: " + memberId + "\r\n") +
+                "Connection: close\r\n\r\n";
     asio::post(c.io, [&c, text = std::move(text), timeout, flag = c.alive]() mutable {
         if (*flag)
             std::make_shared<Probe>(c.io, std::move(text))->start(c.opt.admin, timeout);

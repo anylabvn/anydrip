@@ -11,22 +11,6 @@ std::string createdId(const J &response, const char *field) {
         throw RouterError(200, "9Router không trả mã tài nguyên vừa ghi.");
     return id;
 }
-
-// Merges the one owned field into a fresh snapshot so other combos and options survive.
-void setStrategy(const RouterClient &router, const RouterAction &action) {
-    J all = router.call("GET", "settings").value("comboStrategies", J::object());
-    const auto name = action.owner;
-    if (action.body.contains("value")) {
-        if (!all.contains(name) || !all[name].is_object())
-            all[name] = J::object();
-        all[name]["fallbackStrategy"] = action.body["value"];
-    } else if (all.contains(name) && all[name].is_object()) {
-        all[name].erase("fallbackStrategy");
-        if (all[name].empty() && action.body.value("dropEntry", false))
-            all.erase(name);
-    }
-    router.call("PATCH", "settings", {{"comboStrategies", all}});
-}
 } // namespace
 
 std::string execute(const RouterClient &router, const RouterAction &action, const std::string &credential) {
@@ -49,17 +33,6 @@ std::string execute(const RouterClient &router, const RouterAction &action, cons
         break;
     case Kind::DeleteNode:
         router.call("DELETE", "provider-nodes/" + action.id);
-        break;
-    case Kind::CreateCombo:
-        return createdId(router.call("POST", "combos", body), nullptr);
-    case Kind::UpdateCombo:
-        router.call("PUT", "combos/" + action.id, body);
-        break;
-    case Kind::DeleteCombo:
-        router.call("DELETE", "combos/" + action.id);
-        break;
-    case Kind::SetStrategy:
-        setStrategy(router, action);
         break;
     }
     return action.id;

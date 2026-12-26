@@ -27,7 +27,6 @@ ControlContext::ControlContext(Database &store, Options options, asio::io_contex
                                SettingsPtr initial)
     : db(store), opt(std::move(options)), io(context), gateway(relayed), settings(std::move(initial)),
       relaySecret(relayCredential(store)) {
-    ioSettings = settings;
     auto poster = [this](std::function<void()> job) { post(std::move(job)); };
     auto logger = [this](std::string area, std::string event, J meta) { log(area, event, std::move(meta)); };
     supply = std::make_unique<Supply>(db, opt.sources, SupplyHooks{poster, logger, [this] {
@@ -36,9 +35,15 @@ ControlContext::ControlContext(Database &store, Options options, asio::io_contex
     }});
     supply->configure(SupplyConfig::from(*settings, opt.probe));
     reconciler = std::make_unique<Reconciler>(db, *supply, "http://127.0.0.1:" + std::to_string(opt.admin) + "/bridge",
-                                              ReconcilerHooks{poster, logger, [this](std::string member, std::string header) {
-                                                  probeMember(*this, std::move(member), std::move(header));
-                                              }});
+                                              ReconcilerHooks{poster, logger,
+                                                              [this](std::string fleet, std::string member,
+                                                                     std::string header) {
+                                                                  probeMember(*this, std::move(fleet),
+                                                                              std::move(member), std::move(header));
+                                                              },
+                                                              [this](std::function<void(bool)> done) {
+                                                                  checkAddress(*this, std::move(done));
+                                                              }});
     reconciler->configure(ReconcilerConfig::from(*settings, opt.router));
     watch = std::make_unique<RouterWatch>(opt.router, views, *supply, poster);
     watch->configure(*settings);
@@ -67,14 +72,13 @@ void ControlContext::log(const std::string &area, const std::string &event, J me
 
 void ControlContext::applySettings(SettingsPtr next) {
     saveSettings(db, *next);
-    settings = next;
+    settings = next; // the control thread owns it; the IO thread only reads it from a control job
     supply->configure(SupplyConfig::from(*next, opt.probe));
     reconciler->configure(ReconcilerConfig::from(*next, opt.router));
     watch->configure(*next);
     asio::post(io, [this, next, flag = alive] {
         if (!*flag)
             return;
-        ioSettings = next;
         gateway.configure(next);
         if (!relayStopped)
             relay->configure(next);

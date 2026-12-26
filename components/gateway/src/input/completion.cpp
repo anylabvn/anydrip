@@ -28,7 +28,7 @@ void InputRelay::complete(const Ref &r, CURLcode result) {
             error = "empty";
     }
     if (r->code >= 500 && r->code < 600 && !r->held.empty()) {
-        const auto body = appError(parse(r->held));
+        const auto body = appError(parseBody(r->held));
         if (body == "auth" || body == "denied" || (body == "quota" && r->code != 429))
             error = body;
     }
@@ -50,7 +50,7 @@ void InputRelay::complete(const Ref &r, CURLcode result) {
 // Updates the provider circuit and, when it is still safe, sends the same request to 9Router
 // again. A request whose bytes already reached the client is never replayed.
 bool InputRelay::retry(const Ref &r, const std::string &error, CURLcode, Tick t) {
-    auto &circuit = windows[r->scopes[3]];
+    auto &circuit = windows[r->circuit];
     Tick delay = retryAfter(header(r->response, "retry-after"));
     if ((r->code == 429 || r->code == 503) && delay && circuit.blocked < t + delay) {
         circuit.blocked = t + delay;

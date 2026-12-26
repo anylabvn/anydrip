@@ -36,11 +36,12 @@ void provisioningAndScaling() {
     CHECK(bound(fleet).size() == 5);
     CHECK(proxyNeed(w.fleets) == 5);
     w.converge();
-    CHECK(w.router.state.nodes.size() == 5);
-    CHECK(w.router.state.connections.size() == 5);
-    CHECK(w.combo().size() == 5);
-    CHECK(w.router.state.strategies["lab-combo"]["fallbackStrategy"] == "fallback");
-    CHECK(w.plan().provisioned.size() == 5);
+    CHECK(w.router.state.nodes.size() == 1);
+    CHECK(w.router.state.connections.size() == 1);
+    CHECK(w.router.state.nodes[0]["name"] == "Lab" && w.router.state.nodes[0]["prefix"] == "Lab");
+    CHECK(w.router.state.nodes[0]["baseUrl"] == bridge + "/f1/v1");
+    CHECK(w.router.state.connections[0]["name"] == "Lab");
+    CHECK(w.plan().provisioned.size() == 1 && w.plan().provisioned.contains("f1"));
     CHECK(w.converge() == 0); // idempotent
     std::set<std::string> identities;
     for (const auto &member : fleet.members)
@@ -52,16 +53,14 @@ void provisioningAndScaling() {
     syncMembers(fleet);
     w.converge();
     CHECK(fleet.members.size() == 2);
-    CHECK(w.router.state.nodes.size() == 2);
-    CHECK(w.router.state.connections.size() == 2);
-    CHECK(w.combo().size() == 2);
+    CHECK(w.router.state.nodes.size() == 1 && w.router.state.connections.size() == 1);
     CHECK(fleet.members.front().clientId == first.clientId && fleet.members.front().proxy == first.proxy);
 
     fleet.fleet.count = 3;
     syncMembers(fleet);
     bindProxies(w.fleets, proxies(5), defaults());
     w.converge();
-    CHECK(w.router.state.nodes.size() == 3 && w.combo().size() == 3);
+    CHECK(w.router.state.nodes.size() == 1 && w.router.state.connections.size() == 1);
 }
 
 void partialFailureAndRestart() {
@@ -74,67 +73,60 @@ void partialFailureAndRestart() {
     w.router.apply(first.actions.front());
     // Restart: persisted members are all that survives.
     fleet = FleetState::from(fleet.json());
-    w.ledgers.clear();
     w.converge();
-    CHECK(w.router.state.nodes.size() == 3);
-    CHECK(w.router.state.connections.size() == 3);
-    CHECK(w.router.state.combos.size() == 1 && w.combo().size() == 3);
+    CHECK(w.router.state.nodes.size() == 1);
+    CHECK(w.router.state.connections.size() == 1);
 
     // A write that committed twice leaves a duplicate under the reserved name.
     J copy = w.router.state.nodes[0];
     copy["id"] = "duplicate";
     w.router.state.nodes.push_back(copy);
     w.converge();
-    CHECK(w.router.state.nodes.size() == 3);
+    CHECK(w.router.state.nodes.size() == 1);
 
     // Resources removed by hand come back.
     w.router.state.connections.erase(0);
-    w.router.state.combos = J::array();
     w.converge();
-    CHECK(w.router.state.connections.size() == 3 && w.combo().size() == 3);
+    CHECK(w.router.state.connections.size() == 1);
 }
 
 void foreignMembersAndRemoval() {
     World w;
     w.router.state.nodes.push_back({{"id", "other"}, {"name", "Mine"}, {"prefix", "mine"}});
-    w.router.state.combos.push_back(
-        {{"id", "c1"}, {"name", "lab-combo"}, {"models", J::array({"mine/a", "mine/b"})}});
-    w.router.state.strategies["lab-combo"] = {{"fallbackStrategy", "round-robin"}, {"judgeModel", "x"}};
+    w.router.state.connections.push_back(
+        {{"id", "theirs"}, {"name", "Mine"}, {"provider", "other"}, {"isActive", true}});
     auto &fleet = w.add(2);
     bindProxies(w.fleets, proxies(2), defaults());
     w.converge();
-    CHECK(w.combo().size() == 4 && w.combo()[0] == "mine/a" && w.combo()[1] == "mine/b");
-    CHECK(w.router.state.strategies["lab-combo"]["fallbackStrategy"] == "fallback");
+    CHECK(w.router.state.nodes.size() == 2 && w.router.state.connections.size() == 2);
 
-    fleet.fleet.enabled = false; // pause: members leave the combo, resources stay
+    fleet.fleet.enabled = false; // pause: the fleet's connection goes inactive, resources stay
     w.converge();
-    CHECK(w.combo() == J::array({"mine/a", "mine/b"}));
-    CHECK(w.router.state.nodes.size() == 3 && w.router.state.connections[0]["isActive"] == false);
+    CHECK(w.router.state.nodes.size() == 2);
+    const auto mine = std::find_if(w.router.state.connections.begin(), w.router.state.connections.end(),
+                                   [](const J &row) { return row["name"] == "Lab"; });
+    CHECK(mine != w.router.state.connections.end() && (*mine)["isActive"] == false);
     fleet.fleet.enabled = true;
     w.converge();
-    CHECK(w.combo().size() == 4);
+    CHECK(mine->value("isActive", false) == true);
 
     fleet.removing = true;
     syncMembers(fleet);
     w.converge();
     CHECK(fleet.members.empty());
     CHECK(w.router.state.nodes.size() == 1 && w.router.state.nodes[0]["id"] == "other");
-    CHECK(w.router.state.connections.empty());
-    CHECK(w.combo() == J::array({"mine/a", "mine/b"}));
-    CHECK(w.router.state.strategies["lab-combo"]["fallbackStrategy"] == "round-robin");
-    CHECK(w.router.state.strategies["lab-combo"]["judgeModel"] == "x");
+    CHECK(w.router.state.connections.size() == 1 && w.router.state.connections[0]["id"] == "theirs");
 }
 
-void ownComboIsDeletedWithItsFleet() {
+void ownProviderIsDeletedWithItsFleet() {
     World w;
     auto &fleet = w.add(1, "direct");
     w.converge();
-    CHECK(w.combo().size() == 1);
+    CHECK(w.router.state.nodes.size() == 1 && w.router.state.connections.size() == 1);
     fleet.removing = true;
     syncMembers(fleet);
     w.converge();
-    CHECK(w.router.state.combos.empty() && w.router.state.nodes.empty());
-    CHECK(!w.router.state.strategies.contains("lab-combo"));
+    CHECK(w.router.state.nodes.empty() && w.router.state.connections.empty());
 }
 
 void missingKeyAndProxyShortage() {
@@ -144,7 +136,7 @@ void missingKeyAndProxyShortage() {
     bindProxies(w.fleets, proxies(2), defaults());
     CHECK(bound(fleet).size() == 2); // not enough proxies: never shared in exclusive mode
     w.converge();
-    CHECK(w.router.state.nodes.size() == 2);
+    CHECK(w.router.state.nodes.size() == 1);
 
     StatusFacts facts;
     for (const auto &member : fleet.members) {
@@ -195,7 +187,8 @@ void rebindingFollowsProxyEvidence() {
     bindProxies(w.fleets, supply, defaults());
     CHECK(fleet.members[1].proxy.empty());
 
-    // A refused identity never moves the binding.
+    // A refused identity never moves the binding while the fleet waits instead of replacing it.
+    fleet.fleet.recoveryOverrides["onRefusal"] = "wait";
     supply = proxies(4);
     bindProxies(w.fleets, supply, defaults());
     auto &member = fleet.members[0];
@@ -325,7 +318,7 @@ int main() {
     provisioningAndScaling();
     partialFailureAndRestart();
     foreignMembersAndRemoval();
-    ownComboIsDeletedWithItsFleet();
+    ownProviderIsDeletedWithItsFleet();
     missingKeyAndProxyShortage();
     rebindingFollowsProxyEvidence();
     brokenMembersAreReplacedWhole();
@@ -333,6 +326,11 @@ int main() {
     failurePoliciesAndLimits();
     proofOfASuccessor();
     lateErrorsDoNotEndARateLimit();
+    aRateLimitSurvivesLateResults();
+    refusalStopStopsTheFleet();
+    aRateLimitWaitOutlivesItsSuccessor();
+    aSharedOutageReplacesNobody();
+    loopbackEntriesNeedATrustedLoopbackSource();
     restartBeforeTheFirstCheck();
     memberReasonCodes();
     aForeignConnectionKeepsItsNode();

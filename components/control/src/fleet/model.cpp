@@ -68,9 +68,10 @@ std::vector<std::string> textList(const J &value, const std::string &field) {
 
 void parseRecovery(Fleet &fleet, const J &overrides) {
     static const std::map<std::string, std::pair<int, int>> ranges = {
-        {"proxyFailures", {1, 100}},    {"proxyPauseSec", {1, 86400}},    
+        {"proxyFailures", {1, 100}},    {"proxyPauseSec", {1, 86400}},
         {"providerPauseSec", {1, 86400}}, {"rateLimitWaitSec", {1, 86400}},
-        {"replaceAfterFailures", {1, 100}}, {"maxReplacementsPerHour", {0, 100}}, {"maxProbeAttemptsPerHour", {0, 100}}};
+        {"replaceAfterFailures", {1, 100}}, {"maxReplacementsPerHour", {0, 100}}, {"maxProbeAttemptsPerHour", {0, 100}},
+        {"refusalStreakBeforeStop", {0, 10}}};
     for (const auto &[key, value] : overrides.items()) {
         const auto field = "recovery." + key;
         if (value.is_null())
@@ -78,6 +79,12 @@ void parseRecovery(Fleet &fleet, const J &overrides) {
         if (key == "onFailure") {
             if (value != "replace" && value != "rebind-proxy" && value != "stop")
                 invalid(field, "Chọn replace, rebind-proxy hoặc stop.");
+        } else if (key == "onRefusal") {
+            if (value != "wait" && value != "replace")
+                invalid(field, "Chọn wait hoặc replace.");
+        } else if (key == "proveBeforeServing") {
+            if (!value.is_boolean())
+                invalid(field, "Giá trị phải là đúng hoặc sai.");
         } else {
             const auto range = ranges.find(key);
             if (range == ranges.end())
@@ -96,9 +103,12 @@ FleetDefaults FleetDefaults::from(const Settings &settings) {
     FleetDefaults d;
     d.recovery = {settings.integer("fleet.proxyFailures"),       settings.integer("fleet.proxyPauseSec"),
                   settings.integer("fleet.providerPauseSec"),    settings.integer("fleet.rateLimitWaitSec"),
-                  settings.text("fleet.onFailure"),              settings.integer("fleet.replaceAfterFailures"),
+                  settings.text("fleet.onFailure"),              settings.text("fleet.onRefusal"),
+                  settings.integer("fleet.replaceAfterFailures"),
                   settings.integer("fleet.maxReplacementsPerHour"),
-                  settings.integer("fleet.maxProbeAttemptsPerHour")};
+                  settings.integer("fleet.maxProbeAttemptsPerHour"),
+                  settings.integer("fleet.refusalStreakBeforeStop"),
+                  settings.flag("fleet.proveBeforeServing")};
     d.maxMembers = settings.integer("fleet.maxMembers");
     return d;
 }
@@ -111,9 +121,12 @@ Recovery Fleet::recovery(const FleetDefaults &defaults) const {
     r.providerPauseSec = o.value("providerPauseSec", r.providerPauseSec);
     r.rateLimitWaitSec = o.value("rateLimitWaitSec", r.rateLimitWaitSec);
     r.onFailure = o.value("onFailure", r.onFailure);
+    r.onRefusal = o.value("onRefusal", r.onRefusal);
     r.replaceAfterFailures = o.value("replaceAfterFailures", r.replaceAfterFailures);
     r.maxReplacementsPerHour = o.value("maxReplacementsPerHour", r.maxReplacementsPerHour);
     r.maxProbeAttemptsPerHour = o.value("maxProbeAttemptsPerHour", r.maxProbeAttemptsPerHour);
+    r.refusalStreakBeforeStop = o.value("refusalStreakBeforeStop", r.refusalStreakBeforeStop);
+    r.proveBeforeServing = o.value("proveBeforeServing", r.proveBeforeServing);
     return r;
 }
 
@@ -122,7 +135,6 @@ J Fleet::json() const {
             {"name", name},
             {"enabled", enabled},
             {"count", count},
-            {"combo", {{"name", combo}, {"strategy", strategy}}},
             {"upstream", {{"kind", kind}, {"apiType", apiType}, {"baseUrl", baseUrl}, {"keyEnv", keyEnv},
                           {"models", models}}},
             {"proxy", {{"mode", proxyMode}, {"protocols", protocols}}},
@@ -191,8 +203,9 @@ Fleet parseFleet(const J &body, const FleetDefaults &defaults) {
     if (f.id.size() > maxId || f.id.find_first_not_of(idChars) != std::string::npos)
         invalid("id", "Mã nhóm provider không hợp lệ.");
     f.name = trim(textField(body, "name", "", "name"));
-    if (f.name.empty() || f.name.size() > maxName || f.name.find_first_of("\r\n") != std::string::npos)
-        invalid("name", "Đặt tên cho nhóm provider, tối đa 160 ký tự.");
+    if (f.name.empty() || f.name.size() > maxName ||
+        f.name.find_first_not_of(std::string(idChars) + ".") != std::string::npos)
+        invalid("name", "Tên nhóm provider chỉ gồm chữ, số, dấu gạch, dấu chấm; tối đa 160 ký tự.");
     if (body.contains("enabled") && !body["enabled"].is_boolean())
         invalid("enabled", "Phải là đúng hoặc sai.");
     f.enabled = body.value("enabled", true);
@@ -200,15 +213,6 @@ Fleet parseFleet(const J &body, const FleetDefaults &defaults) {
         body["count"].get<long long>() > defaults.maxMembers)
         invalid("count", "Số provider phải từ 1 đến " + std::to_string(defaults.maxMembers) + ".");
     f.count = body["count"].get<int>();
-
-    const J combo = section(body, "combo");
-    f.combo = textField(combo, "name", "", "combo.name");
-    if (f.combo.empty() || f.combo.size() > maxName ||
-        f.combo.find_first_not_of(std::string(idChars) + ".") != std::string::npos)
-        invalid("combo.name", "Tên combo chỉ gồm chữ, số, dấu gạch và dấu chấm.");
-    f.strategy = textField(combo, "strategy", "fallback", "combo.strategy");
-    if (f.strategy != "fallback" && f.strategy != "round-robin")
-        invalid("combo.strategy", "Chọn fallback hoặc round-robin.");
 
     const J upstream = section(body, "upstream");
     f.kind = textField(upstream, "kind", "openai-compatible", "upstream.kind");
@@ -261,9 +265,6 @@ void checkAgainst(const Fleet &fleet, const std::vector<const Fleet *> &others) 
             continue;
         if (other->name == fleet.name)
             invalid("name", "Đã có nhóm provider khác trùng tên.");
-        if (other->combo == fleet.combo && other->strategy != fleet.strategy)
-            invalid("combo.strategy", "Nhóm provider \"" + other->name + "\" dùng chung combo với chiến lược " +
-                                          other->strategy + "; chọn giống nhau.");
     }
 }
 } // namespace anydrip

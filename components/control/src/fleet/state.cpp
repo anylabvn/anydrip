@@ -26,10 +26,9 @@ MemberHealth MemberHealth::from(const J &stored) {
 
 J Member::json() const {
     return {{"id", id},         {"name", name},     {"clientId", clientId}, {"machineId", machineId},
-            {"resource", resource}, {"prefix", prefix}, {"index", index},   {"retiring", retiring},
-            {"proxy", proxy},   {"nodeId", nodeId}, {"connectionId", connectionId},
-            {"standby", standby}, {"verified", verified}, {"replaces", replaces}, {"failure", failure}, {"createdAt", createdAt},
-            {"avoid", avoid},   {"health", health.json()}};
+            {"index", index},   {"retiring", retiring}, {"proxy", proxy},
+            {"standby", standby}, {"verified", verified}, {"replaces", replaces}, {"failure", failure},
+            {"createdAt", createdAt}, {"avoid", avoid}, {"health", health.json()}};
 }
 
 Member Member::from(const J &stored) {
@@ -38,13 +37,9 @@ Member Member::from(const J &stored) {
     m.name = str(stored, "name");
     m.clientId = str(stored, "clientId");
     m.machineId = str(stored, "machineId");
-    m.resource = str(stored, "resource");
-    m.prefix = str(stored, "prefix");
     m.index = stored.value("index", 0);
     m.retiring = stored.value("retiring", false);
     m.proxy = str(stored, "proxy");
-    m.nodeId = str(stored, "nodeId");
-    m.connectionId = str(stored, "connectionId");
     m.standby = stored.value("standby", false);
     m.verified = stored.value("verified", false);
     m.replaces = str(stored, "replaces");
@@ -59,8 +54,10 @@ J FleetState::json() const {
     J list = J::array();
     for (const auto &member : members)
         list.push_back(member.json());
-    return {{"fleet", fleet.json()}, {"members", list}, {"removing", removing}, {"revision", revision},
-            {"replacements", replacements}, {"attempts", attempts}, {"windowFrom", windowFrom}};
+    return {{"fleet", fleet.json()}, {"members", list}, {"credential", credential},
+            {"nodeId", nodeId}, {"connectionId", connectionId}, {"removing", removing}, {"revision", revision},
+            {"replacements", replacements}, {"attempts", attempts}, {"refusals", refusals},
+            {"windowFrom", windowFrom}};
 }
 
 FleetState FleetState::from(const J &stored) {
@@ -72,10 +69,14 @@ FleetState FleetState::from(const J &stored) {
     s.fleet = parseFleet(f, lenient);
     for (const auto &member : stored.value("members", J::array()))
         s.members.push_back(Member::from(member));
+    s.credential = str(stored, "credential");
+    s.nodeId = str(stored, "nodeId");
+    s.connectionId = str(stored, "connectionId");
     s.removing = stored.value("removing", false);
     s.revision = stored.value("revision", 0);
     s.replacements = stored.value("replacements", J::array());
     s.attempts = stored.value("attempts", J::array());
+    s.refusals = stored.value("refusals", J::array());
     s.windowFrom = stored.value("windowFrom", Tick(0));
     return s;
 }
@@ -90,10 +91,29 @@ Member newMember(int index) {
     m.index = index;
     m.clientId = uid();
     m.machineId = uid();
-    m.resource = "anydrip/member/" + m.id;
-    m.prefix = "ad-" + m.id;
     m.createdAt = epoch();
     return m;
+}
+
+std::string newRelayCredential() {
+    constexpr std::size_t bytes = 32; // 256-bit credential 9Router presents to the bridge
+    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::random_device random; // platform entropy, never an expanded PRNG seed
+    std::string out;
+    out.reserve(43);
+    unsigned buffer = 0;
+    int bits = 0;
+    for (std::size_t i = 0; i < bytes; ++i) {
+        buffer = (buffer << 8) | (random() & 0xff);
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out.push_back(alphabet[(buffer >> bits) & 0x3f]);
+        }
+    }
+    if (bits > 0)
+        out.push_back(alphabet[(buffer << (6 - bits)) & 0x3f]);
+    return out;
 }
 
 bool syncMembers(FleetState &state) {

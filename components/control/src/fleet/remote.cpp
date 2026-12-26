@@ -4,7 +4,7 @@
 
 namespace anydrip {
 namespace {
-// Longest dependency chain written in one go: node, connection, combo, then activation.
+// Longest dependency chain written in one go: node, connection, then activation.
 constexpr int maxChainedPasses = 5;
 }
 
@@ -15,9 +15,10 @@ struct Reconciler::Job {
         int status = -1;
     };
     std::vector<RouterAction> actions;
-    std::map<std::string, std::string> credentials; // member -> key, held only while writing
+    std::map<std::string, std::string> credentials; // fleet -> relay credential, held only while writing
     std::vector<Result> results;
     bool cut = false;
+    std::string error; // set when the batch itself failed before it could run
 };
 
 void Reconciler::observeRemote() {
@@ -46,6 +47,8 @@ void Reconciler::observeRemote() {
     });
 }
 
+// The remote worker hands its result back here. The job runs on the control thread, so
+// whatever it throws is caught there: `busy` must be cleared or nothing is observed again.
 void Reconciler::stepFailed(const std::string &error) {
     busy = false;
     backOff();
@@ -71,33 +74,38 @@ void Reconciler::planned(int status, const std::string &error, std::shared_ptr<c
         return;
     }
     routerStatus = -1;
-    PlanInput input{fleets, *seen, bridgeBase, {}, routable, {}, {}};
+    PlanInput input{fleets, *seen, bridgeBase, {}, {}, {}};
     auto job = std::make_shared<Job>();
-    for (const auto &[_, state] : fleets)
+    for (const auto &[id, state] : fleets) {
+        bool key = false, open = false;
         for (const auto &member : state.members) {
-            const auto key = env(memberKeyEnv(state.fleet, member.index).c_str());
-            if (key.empty())
+            if (!member.active())
                 continue;
-            input.keyPresent.insert(member.id);
-            job->credentials[member.id] = key;
-            const auto written = appliedKeys.find(member.id);
-            if (written == appliedKeys.end() || written->second != std::hash<std::string>{}(key))
-                input.staleKey.insert(member.id);
+            key |= !env(memberKeyEnv(state.fleet, member.index).c_str()).empty();
+            open |= routable.contains(member.id);
         }
-    input.suspended = suspendedMembers();
-    RemotePlan plan = planRemote(input, ledgers);
-    persistLedgers(); // ownership is recorded before anything is written
-    for (auto &[_, state] : fleets) {
+        if (key)
+            input.keyPresent.insert(id);
+        if (open)
+            input.routable.insert(id);
+        if (state.credential.empty())
+            continue;
+        job->credentials[id] = state.credential;
+        const auto written = appliedKeys.find(id);
+        if (written == appliedKeys.end() || written->second != std::hash<std::string>{}(state.credential))
+            input.staleKey.insert(id);
+    }
+    RemotePlan plan = planRemote(input);
+    for (auto &[id, state] : fleets) {
         bool changed = false;
-        for (auto &member : state.members)
-            if (const auto ids = plan.observed.find(member.id); ids != plan.observed.end() &&
-                (member.nodeId != ids->second.first || member.connectionId != ids->second.second)) {
-                member.nodeId = ids->second.first;
-                member.connectionId = ids->second.second;
-                changed = true;
-            }
+        if (const auto ids = plan.observed.find(id); ids != plan.observed.end() &&
+            (state.nodeId != ids->second.first || state.connectionId != ids->second.second)) {
+            state.nodeId = ids->second.first;
+            state.connectionId = ids->second.second;
+            changed = true;
+        }
         const auto recorded = state.replacements.size();
-        if (promote(state, plan.ready, epoch())) {
+        if (promote(state, plan.ready, epoch(), state.fleet.recovery(config.defaults).replacesRefusals())) {
             changed = localDue = remoteDue = true;
             for (auto i = recorded; i < state.replacements.size(); ++i) {
                 J meta = state.replacements[i];
@@ -125,34 +133,47 @@ void Reconciler::planned(int status, const std::string &error, std::shared_ptr<c
         return;
     }
     job->actions = std::move(plan.actions);
+    applyRemote(job);
+}
+
+// Every action is attempted even when one throws: a rejected write on one fleet says nothing
+// about the next one. The exception is recorded against its owner and handled like any failure.
+void Reconciler::applyRemote(std::shared_ptr<Job> job) {
     asio::post(*remote, [this, job, router = RouterClient{config.routerUrl, config.routerTimeoutMs}, flag = alive,
                          post = hooks.post, limit = config.applyTimeoutMs] {
-        const Tick deadline = now() + limit;
-        std::set<std::string> failed;
-        for (std::size_t i = 0; i < job->actions.size() && *flag; ++i) {
-            const auto &action = job->actions[i];
-            if (now() >= deadline) {
-                job->cut = true;
-                break;
+        try {
+            if (!*flag)
+                return;
+            const Tick deadline = now() + limit;
+            std::set<std::string> failed;
+            for (std::size_t i = 0; i < job->actions.size() && *flag; ++i) {
+                const auto &action = job->actions[i];
+                if (now() >= deadline) {
+                    job->cut = true;
+                    break;
+                }
+                if (failed.contains(action.owner))
+                    continue;
+                Job::Result result{i, "", "", -1};
+                try {
+                    const auto key = job->credentials.find(action.owner);
+                    result.id = execute(router, action, key == job->credentials.end() ? "" : key->second);
+                } catch (const RouterError &e) {
+                    result.error = e.what();
+                    result.status = e.status;
+                } catch (const std::exception &) {
+                    result.error = "9Router trả dữ liệu không tương thích.";
+                    result.status = 200;
+                }
+                failed.insert(result.error.empty() ? std::string() : action.owner);
+                job->results.push_back(result);
+                // Without a reachable, authenticated 9Router nothing else can succeed.
+                if (result.status == 0 || result.status == 401 || result.status == 403)
+                    break;
             }
-            if (failed.contains(action.owner))
-                continue;
-            Job::Result result{i, "", "", -1};
-            try {
-                const auto key = job->credentials.find(action.owner);
-                result.id = execute(router, action, key == job->credentials.end() ? "" : key->second);
-            } catch (const RouterError &e) {
-                result.error = e.what();
-                result.status = e.status;
-            } catch (const std::exception &) {
-                result.error = "9Router trả dữ liệu không tương thích.";
-                result.status = 200;
-            }
-            failed.insert(result.error.empty() ? std::string() : action.owner);
-            job->results.push_back(result);
-            // Without a reachable, authenticated 9Router nothing else can succeed.
-            if (result.status == 0 || result.status == 401 || result.status == 403)
-                break;
+        } catch (const std::exception &error) {
+            job->cut = true;
+            job->error = error.what();
         }
         post([this, job, flag] {
             if (*flag)
@@ -167,9 +188,7 @@ void Reconciler::applied(std::shared_ptr<Job> job) {
     bool failed = false;
     for (const auto &result : job->results) {
         const auto &action = job->actions[result.action];
-        J meta = {{"provider", action.combo() ? "" : action.owner},
-                  {"combo", action.combo() ? action.owner : ""},
-                  {"level", result.error.empty() ? "info" : "error"}};
+        J meta = {{"fleet", action.owner}, {"level", result.error.empty() ? "info" : "error"}};
         if (!result.error.empty()) {
             failed = true;
             routerError = result.error;
@@ -178,32 +197,35 @@ void Reconciler::applied(std::shared_ptr<Job> job) {
             meta["error"] = result.error;
         }
         hooks.log("router", actionName(action.kind), meta);
-        FleetState *state = nullptr;
-        auto *member = action.combo() ? nullptr : memberById(action.owner, &state);
-        if (!member)
+        const auto found = fleets.find(action.owner);
+        if (found == fleets.end())
             continue;
+        auto &state = found->second;
         if (!result.error.empty()) {
-            // An unreachable or locked 9Router says nothing about this member's resources.
+            // An unreachable or locked 9Router says nothing about this fleet's resources.
             if (result.status != 0 && result.status != 401 && result.status != 403 && result.status != 429) {
-                ++writeErrors[member->id];
+                ++writeErrors[action.owner];
                 localDue = true;
             }
             continue;
         }
-        writeErrors.erase(member->id);
+        writeErrors.erase(action.owner);
         using Kind = RouterAction::Kind;
         if (action.kind == Kind::CreateNode)
-            member->nodeId = result.id;
+            state.nodeId = result.id;
         if (action.kind == Kind::CreateConnection)
-            member->connectionId = result.id;
+            state.connectionId = result.id;
         if (action.kind == Kind::CreateConnection || action.kind == Kind::UpdateConnection)
-            if (const auto key = job->credentials.find(member->id); key != job->credentials.end())
-                appliedKeys[member->id] = std::hash<std::string>{}(key->second);
-        persist(*state);
+            if (const auto key = job->credentials.find(action.owner); key != job->credentials.end())
+                appliedKeys[action.owner] = std::hash<std::string>{}(key->second);
+        persist(state);
     }
     if (failed)
         backOff();
-    else if (job->cut || ++chained < maxChainedPasses) {
+    else if (!job->error.empty()) { // the batch itself threw: report it, wait, try again later
+        hooks.log("router", "apply_failed", {{"error", job->error}, {"level", "error"}});
+        backOff();
+    } else if (job->cut || ++chained < maxChainedPasses) {
         backoff = nextRemote = 0;
         remoteDue = true;
     } else { // still not converged: do not spin on a 9Router that ignores writes
@@ -213,58 +235,62 @@ void Reconciler::applied(std::shared_ptr<Job> job) {
 }
 
 void Reconciler::finishRemovals(const RemotePlan &plan) {
-    for (const auto &name : plan.releasedCombos)
-        ledgers.erase(name);
-    if (!plan.releasedCombos.empty())
-        persistLedgers();
-    for (auto it = fleets.begin(); it != fleets.end();) {
-        auto &state = it->second;
+    // Members live only in fleet state, so a retired member leaves the list at once.
+    for (auto &[id, state] : fleets) {
         const auto before = state.members.size();
-        std::erase_if(state.members, [&](const Member &m) { return m.retiring && plan.removed.contains(m.id); });
-        for (const auto &id : plan.removed) {
-            latencies.erase(id);
-            appliedKeys.erase(id);
-            writeErrors.erase(id);
-            verifyAfter.erase(id);
-        }
-        // The fleet record goes last, after its resources and combo entries are gone.
-        const bool comboPending = ledgers.contains(state.fleet.combo) &&
-                                  std::none_of(fleets.begin(), fleets.end(), [&](const auto &other) {
-                                      return !other.second.removing &&
-                                             other.second.fleet.combo == state.fleet.combo;
-                                  });
-        if (state.removing && state.members.empty() && !comboPending) {
-            db.erase("fleet:" + it->first);
-            hooks.log("fleet", "removed", {{"fleet", it->first}, {"level", "info"}});
-            it = fleets.erase(it);
-            continue;
-        }
+        for (const auto &member : state.members)
+            if (member.retiring) {
+                latencies.erase(member.id);
+                verifyAfter.erase(member.id);
+            }
+        std::erase_if(state.members, [](const Member &m) { return m.retiring; });
         if (state.members.size() != before)
             persist(state);
-        ++it;
+    }
+    for (const auto &id : plan.removed) {
+        const auto it = fleets.find(id);
+        if (it == fleets.end())
+            continue;
+        auto &state = it->second;
+        appliedKeys.erase(id);
+        writeErrors.erase(id);
+        verifyAfter.erase(id);
+        // The fleet record goes last, after its provider is gone from 9Router.
+        if (state.removing) {
+            db.erase("fleet:" + id);
+            hooks.log("fleet", "removed", {{"fleet", id}, {"level", "info"}});
+            fleets.erase(it);
+        }
     }
 }
 
-// Every new member is called once through its own path before it counts: bridge, its proxy
-// and its identity, on the model list, which spends no quota.
+// The fleet provider is called once through the bridge with the fleet credential; the member the
+// bridge is asked to prove serves the probe through its own proxy and counts as verified when it
+// answers. A successor waiting to be swapped in is proven first.
 void Reconciler::verifyMembers(const std::set<std::string> &ready) {
-    for (const auto &[_, state] : fleets)
+    for (const auto &[id, state] : fleets) {
+        if (state.removing || !state.fleet.enabled || !ready.contains(id) || state.credential.empty())
+            continue;
+        std::vector<const Member *> targets;
         for (const auto &member : state.members) {
-            if (member.verified || member.retiring || !state.fleet.enabled || !ready.contains(member.id) ||
-                member.health.circuit != "closed") {
-                verifyAfter.erase(member.id); // nothing to retry
+            if (member.retiring || member.health.circuit != "closed" || !member.failure.empty() ||
+                (!state.fleet.direct() && routes(member.id).empty()))
                 continue;
-            }
-            if (verifyAfter[member.id] > now())
-                continue;
-            const auto key = env(memberKeyEnv(state.fleet, member.index).c_str());
-            if (key.empty())
-                continue;
-            verifyAfter[member.id] = now() + state.fleet.recovery(config.defaults).providerPauseSec * Tick(1000);
-            if (hooks.probe)
-                hooks.probe(member.id, state.fleet.kind == "anthropic-compatible" ? "x-api-key: " + key
-                                                                                  : "Authorization: Bearer " + key);
+            if (member.standby || !member.verified)
+                targets.push_back(&member);
         }
+        std::stable_sort(targets.begin(), targets.end(),
+                         [](const Member *a, const Member *b) { return a->standby && !b->standby; });
+        for (const auto *target : targets) {
+            if (verifyAfter[target->id] > now())
+                continue;
+            verifyAfter[target->id] = now() + state.fleet.recovery(config.defaults).providerPauseSec * Tick(1000);
+            if (hooks.probe)
+                hooks.probe(id, target->id,
+                            state.fleet.kind == "anthropic-compatible" ? "x-api-key: " + state.credential
+                                                                      : "Authorization: Bearer " + state.credential);
+        }
+    }
 }
 
 // Optional end-to-end test through 9Router, off by default because it can consume quota.
@@ -273,13 +299,12 @@ void Reconciler::verify() {
         return;
     nextVerify = now() + config.verifyMs;
     std::vector<std::pair<std::string, std::string>> targets;
-    for (const auto &[_, state] : fleets)
-        for (const auto &member : state.members)
-            if (state.fleet.enabled && provisioned.contains(member.id))
-                targets.push_back({member.id, member.connectionId});
+    for (const auto &[id, state] : fleets)
+        if (state.fleet.enabled && provisioned.contains(id) && !state.connectionId.empty())
+            targets.push_back({id, state.connectionId});
     asio::post(*remote, [this, targets, router = RouterClient{config.routerUrl, config.routerTimeoutMs},
                          flag = alive, post = hooks.post] {
-        for (const auto &[member, connection] : targets) {
+        for (const auto &[fleet, connection] : targets) {
             if (!*flag)
                 return;
             bool valid = false;
@@ -287,10 +312,10 @@ void Reconciler::verify() {
                 valid = router.call("POST", "providers/" + connection + "/test").value("valid", false);
             } catch (const std::exception &) {
             }
-            post([this, member = member, valid, flag] {
+            post([this, fleet = fleet, valid, flag] {
                 if (*flag)
                     hooks.log("fleet", "member_verified",
-                              {{"provider", member}, {"ok", valid}, {"level", valid ? "info" : "warn"}});
+                              {{"fleet", fleet}, {"ok", valid}, {"level", valid ? "info" : "warn"}});
             });
         }
     });

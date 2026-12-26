@@ -19,7 +19,7 @@ void OutputRelay::configure(OutputConfig config) { cfg = config; }
 
 void OutputRelay::route(const std::string &requestId, const std::string &proxy) {
     if (const auto it = jobs.find(requestId); it != jobs.end())
-        it->second->target.proxy = proxy;
+        it->second->routeProxy = proxy;
 }
 
 void OutputRelay::beginShutdown() {
@@ -34,6 +34,7 @@ void OutputRelay::beginShutdown() {
 }
 
 void OutputRelay::complete(const Ref &r, CURLcode result) {
+    r->pending = false;
     auto error = r->error.empty() ? netError(result) : r->error;
     const bool responseFailure = !r->error.empty() && !r->error.starts_with("http_");
     r->errorSource = r->error == "buffer_limit"               ? "gateway"
@@ -43,45 +44,68 @@ void OutputRelay::complete(const Ref &r, CURLcode result) {
     // Read curl's evidence before the handle is released.
     long connectStatus = 0;
     curl_easy_getinfo(r->easy, CURLINFO_HTTP_CONNECTCODE, &connectStatus);
-    const bool shielded = !r->target.transportProxy.empty();
+    const auto &candidate = r->candidate();
+    const bool shielded = !candidate.transportProxy.empty();
     const bool unreachable = result == CURLE_COULDNT_RESOLVE_PROXY || result == CURLE_PROXY ||
                              result == CURLE_COULDNT_CONNECT;
     // The loopback relay picks among raw routes and tracks their failures itself, so the initially
     // selected proxy is only blamed when this call talked to it directly.
-    r->proxyFailure = !shielded && !r->target.proxy.empty() && (unreachable || connectStatus == 407);
+    r->proxyFailure = !shielded && !candidate.proxy.empty() && (unreachable || connectStatus == 407);
     const bool shieldUnavailable = shielded && !r->established && (connectStatus >= 400 || unreachable);
     if (shieldUnavailable)
         r->errorSource = "proxy_transport";
     if (!shieldUnavailable && !responseFailure)
         if (const auto transport = netError(result); !transport.empty())
             error = transport;
-    finish(r, shieldUnavailable ? "proxy_unavailable" : error,
-           shieldUnavailable ? 503
-               : result == CURLE_OK ? 0 : result == CURLE_OPERATION_TIMEDOUT ? 504 : 502);
+    if (const auto wait = retryAfter(header(r->response, "retry-after")); wait > 0)
+        r->retryAfterMs = std::min<Tick>(Tick(cfg.retryAfterMaxSec) * 1000, std::max(r->retryAfterMs, wait));
+    const auto finalError = shieldUnavailable ? "proxy_unavailable" : error;
+    const int finalStatus = shieldUnavailable ? 503
+                           : result == CURLE_OK ? 0
+                           : result == CURLE_OPERATION_TIMEDOUT ? 504 : 502;
+    // A completed HTTP exchange is the provider's own answer, even when it is a refusal; once any
+    // byte reached the client nothing may be replayed.
+    const bool answered = result == CURLE_OK && r->code >= 100 &&
+                          (r->error.empty() || r->error.starts_with("http_"));
+    if (answered || r->client->sent || r->cancelled) {
+        record(r, finalError, r->code >= 100 ? r->code : finalStatus);
+        return finish(r, finalError, finalStatus);
+    }
+    record(r, finalError, finalStatus);
+    ++r->at;
+    advance(r, finalError, finalStatus);
 }
 
 void OutputRelay::report(const Job &r, const std::string &error, int status, const OutputDone &done) const {
     if (!done)
         return;
+    const auto &candidate = r.candidate();
     OutputOutcome outcome;
     outcome.requestId = r.id;
     outcome.fleet = r.target.fleet;
     outcome.provider = r.target.provider;
-    outcome.proxy = r.target.proxy;
+    outcome.member = candidate.member;
+    outcome.proxy = r.usedProxy();
     outcome.error = safeError(error);
     outcome.status = status;
     outcome.cancelled = r.cancelled;
     outcome.committed = r.client->sent;
-    outcome.shielded = !r.target.transportProxy.empty();
+    outcome.shielded = !candidate.transportProxy.empty();
     outcome.established = r.established;
     outcome.proxyFailure = r.proxyFailure && !localError(error);
-    outcome.retryAfterMs = retryAfter(header(r.response, "retry-after"));
+    outcome.attempts = int(r.tries.size());
+    outcome.tries = r.tries;
+    outcome.retryAfterMs = r.retryAfterMs;
     outcome.ms = now() - r.birth;
     outcome.ttfbMs = r.ttfb;
     done(outcome);
 }
 
 void OutputRelay::finish(const Ref &r, const std::string &error, int status) {
+    if (r->pending) { // cancelled or shut down while an attempt was in flight
+        r->pending = false;
+        record(r, error, r->code >= 100 ? r->code : status);
+    }
     const int observed = r->code >= 100 && r->code <= 599 ? r->code
                          : status                         ? status
                          : error == "timeout"             ? 504
@@ -108,8 +132,16 @@ void OutputRelay::finish(const Ref &r, const std::string &error, int status) {
     if (client->closed)
         return;
     wiring.flush->track(client);
-    if (!committed && status)
-        return client->fail(status, error, keep->id);
+    if (!committed && status) {
+        const auto retry = keep->retryAfterMs > 0
+                               ? "Retry-After: " + std::to_string((keep->retryAfterMs + 999) / 1000) + "\r\n"
+                               : "";
+        J body = {{"error", {{"message", error}, {"type", "gateway_error"}, {"reasonCode", safeError(error)}}},
+                  {"request_id", keep->id}};
+        if (!keep->correlation.trace.empty())
+            body["trace"] = keep->correlation.trace;
+        return client->reply(status, dump(body), "application/json", retry);
+    }
     keep->commit();
     if (!status && client->method != "HEAD" && keep->code != 204 && keep->code != 304)
         client->send("0\r\n\r\n");
