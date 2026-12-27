@@ -42,7 +42,7 @@ export const label = (table, code) => tables[table][code]?.[0] ?? code ?? null;
 export function badge(table, code) {
   if (code == null) return null;
   const [text, tone] = tables[table][code] || [code];
-  return { text, tone, title: text };
+  return { text, tone, title: text, badge: true };
 }
 export const options = (table, only) => (only ? only.map((code) => [code, tables[table][code]]) : Object.entries(tables[table])).map(([value, [text]]) => ({ value, label: text }));
 

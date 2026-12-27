@@ -31,7 +31,8 @@ export function openDialog({ title, body, submitLabel, submit, cancelLabel = "Đ
     const problem = h("p", { class: "form-error", role: "alert", hidden: true });
     const main = submitLabel && h("button", { type: "submit", class: danger ? "danger" : "primary" }, submitLabel);
     const form = h("form", { method: "dialog", novalidate: true },
-      h("h2", null, title), h("div", { class: "dialog-body" }, body), problem,
+      h("div", { class: "dialog-head" }, h("h2", null, title), button("✕", () => dialog.close(), { class: "dialog-close", "aria-label": "Đóng hộp thoại", title: "Đóng" })),
+      h("div", { class: "dialog-body" }, body), problem,
       h("div", { class: "dialog-actions" }, button(cancelLabel, () => dialog.close()), main));
     const dialog = h("dialog", { class: wide ? "wide" : null, "aria-label": title }, form);
     let result = false;

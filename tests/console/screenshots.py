@@ -11,17 +11,18 @@ from playwright.sync_api import sync_playwright
 BASE = "http://127.0.0.1:20240"
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 PAGES = {
-    "overview": "overview", "input": "input", "router": "router", "output": "output", "requests": "requests",
-    "fleets": "fleets/f1", "fleet-new": "fleets/new", "fleet-edit": "fleets/f1/edit", "supply": "supply",
+    "overview": "overview", "input": "input", "router": "router", "output": "output", "requests": "requests", "charts": "charts",
+    "fleets": "fleets", "fleet-detail": "fleets/f1", "fleet-new": "fleets/new", "fleet-edit": "fleets/f1/edit", "optimize": "optimize", "supply": "supply",
     "inventory": "inventory", "sources": "sources", "trace": "trace", "events": "events",
-    "config": "config/input", "config-search": "config", "presets": "presets", "system": "system",
+    "config": "config", "config-search": "config", "presets": "presets", "system": "system",
+    "input-config": "input/config", "router-config": "router/config", "output-config": "output/config",
+    "supply-config": "supply/config", "fleets-config": "fleets/config", "system-config": "system/config",
 }
-# Reports elements that stick out of the window and any horizontal page scroll.
+# Reports anything that sticks out sideways. Pages flow and scroll down inside #view by design.
 LAYOUT = """() => {
   const found = [], view = document.querySelector('#view');
   if (document.documentElement.scrollWidth > innerWidth) found.push('page scrolls sideways');
   if (view.scrollWidth > view.clientWidth + 1) found.push('view scrolls sideways ' + view.scrollWidth + '>' + view.clientWidth);
-  if (view.scrollHeight > view.clientHeight + 1) found.push('view scrolls down ' + view.scrollHeight + '>' + view.clientHeight);
   const bar = document.querySelector('#status');
   if (bar.scrollWidth > bar.clientWidth + 1) found.push('status bar cut ' + bar.scrollWidth + '>' + bar.clientWidth);
   return found;
@@ -52,6 +53,7 @@ def main():
         for width, height in sizes:
             for theme in ("dark", "light"):
                 context = browser.new_context(viewport={"width": width, "height": height}, color_scheme=theme)
+                context.add_init_script(f"localStorage.setItem('anydrip.theme', '{theme}')")
                 page = context.new_page()
                 page.on("console", lambda message: message.type in ("error", "warning") and print("CONSOLE", message.text))
                 page.on("pageerror", lambda error: print("PAGE ERROR", error))

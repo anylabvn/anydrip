@@ -81,7 +81,7 @@ def five_five_five(t):
 
 
 def model_listing(t, fleet):
-    """Does 9Router's model listing pass through the bridge and a pool member's proxy?"""
+    """The bridge lists the fleet's own models; a probe still proves the path through the member proxy."""
     member = fleet["members"][0]
     connection = t.rows("providers")[0]
     before = len(t.upstream.seen)
@@ -90,16 +90,26 @@ def model_listing(t, fleet):
     reply = json.loads(raw or b"{}")
     expect(status == 200 and reply.get("models"), f"the stand-in answers its own model listing: {status} {raw[:200]!r}")
     listing = [e for e in t.upstream.seen[before:] if e["method"] == "GET" and e["path"].endswith("/models")]
-    expect(len(listing) == 1, f"the listing reached the provider exactly once, got {len(listing)}")
-    seen = listing[0]["headers"]
-    expect(seen.get("x-anydrip-client-id") == member["clientId"] and
-           seen.get("x-anydrip-machine-id") == member["machineId"], "the listing carried the member identity")
-    expect(seen.get("authorization") == "Bearer " + KEY, "the listing carried the provider key")
+    expect(not listing, f"the listing is answered by the bridge, not the upstream, got {len(listing)}")
     carried = [url(proxy) for proxy in t.proxies
                if any(e["method"] == "GET" and e["path"].endswith("/models")
                       for e in proxy.seen[starts[url(proxy)]:])]
-    expect(carried == [member["proxy"]], f"the listing used only the member's own proxy, got {carried}")
-    print("model listing: passes through the bridge and the member proxy, so verify-before-swap is meaningful",
+    expect(not carried, f"the listing needs no proxy, got {carried}")
+    credential = t.stored("fleet:" + fleet["id"])["credential"]
+    status, raw, _ = request(t.admin, f"/bridge/{fleet['id']}/v1/models", None,
+                             {"Authorization": "Bearer " + credential, "X-AnyDrip-Probe": member["id"]}, method="GET")
+    expect(status == 200, f"the probe answers through the bridge: {status} {raw[:200]!r}")
+    listing = [e for e in t.upstream.seen[before:] if e["method"] == "GET" and e["path"].endswith("/models")]
+    expect(len(listing) == 1, f"the probe reached the provider exactly once, got {len(listing)}")
+    seen = listing[0]["headers"]
+    expect(seen.get("x-anydrip-client-id") == member["clientId"] and
+           seen.get("x-anydrip-machine-id") == member["machineId"], "the probe carried the member identity")
+    expect(seen.get("authorization") == "Bearer " + KEY, "the probe carried the provider key")
+    carried = [url(proxy) for proxy in t.proxies
+               if any(e["method"] == "GET" and e["path"].endswith("/models")
+                      for e in proxy.seen[starts[url(proxy)]:])]
+    expect(carried == [member["proxy"]], f"the probe used only the member's own proxy, got {carried}")
+    print("model listing: the bridge answers the fleet's models; the probe proves the path through the member proxy",
           flush=True)
 
 

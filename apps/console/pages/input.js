@@ -1,14 +1,12 @@
-import { h, button } from "../lib/dom.js";
+import { h } from "../lib/dom.js";
 import { createFacts, latencyRows } from "../lib/facts.js";
 import { pane, link } from "../lib/pane.js";
 import { ms, num, rate, ratio } from "../lib/format.js";
-import { api } from "../lib/api.js";
-import { attempt, confirmAction } from "../lib/dialog.js";
-import { refresh } from "../lib/store.js";
 import { watchRequests } from "../lib/requests.js";
 import { createPill, createMetric } from "../lib/cards.js";
-import { configHref } from "../shell/routes.js";
-import { chartGroup, errorsPane, requestTable, settingsPane } from "./shared.js";
+import { createStage } from "../lib/stage.js";
+import { createSection } from "../lib/section.js";
+import { errorsPane, requestTable, settingsPane } from "./shared.js";
 import { inputState } from "./overview.js";
 
 const limitNote = (value, unit) => (value == null ? null : value === 0 ? "không giới hạn" : "giới hạn " + num(value) + unit);
@@ -16,10 +14,10 @@ const limitNote = (value, unit) => (value == null ? null : value === 0 ? "không
 // The at-a-glance row: relay state plus the six load numbers of the moment.
 function createHero() {
   const statePill = createPill("Relay vào");
-  const active = createMetric("Đang chạy", "#input");
-  const queued = createMetric("Đang chờ", "#input");
-  const perSecond = createMetric("Mỗi giây", "#input");
-  const perMinute = createMetric("Mỗi phút", "#input");
+  const active = createMetric("Đang chạy", "#input", { bar: true });
+  const queued = createMetric("Đang chờ", "#input", { bar: true });
+  const perSecond = createMetric("Mỗi giây", "#input", { bar: true });
+  const perMinute = createMetric("Mỗi phút", "#input", { bar: true });
   const oldest = createMetric("Chờ lâu nhất", "#input");
   const latency = createMetric("p95 nhận→trả", "#requests");
   const cards = [active, queued, perSecond, perMinute, oldest, latency];
@@ -31,16 +29,20 @@ function createHero() {
       statePill.set(inputState(input));
       const full = (value, limit) => (limit ? value >= limit : false);
       active.set(num(input.active) + (input.limits?.active ? " / " + input.limits.active : ""), limitNote(input.limits?.active, ""), full(input.active, input.limits?.active) ? "warn" : "ok");
+      active.setBar(input.active || 0, input.limits?.active || 1, "đang chạy " + num(input.active) + " / " + num(input.limits?.active));
       queued.set(num(input.queued) + (input.limits?.queue ? " / " + input.limits.queue : ""), limitNote(input.limits?.queue, ""), full(input.queued, input.limits?.queue) ? "warn" : "ok");
+      queued.setBar(input.queued || 0, input.limits?.queue || 1, "đang chờ " + num(input.queued) + " / " + num(input.limits?.queue));
       perSecond.set(rate(input.rate?.rps) || "0", limitNote(input.limits?.maxPerSecond, ""), "ok");
+      perSecond.setBar(input.rate?.rps || 0, input.limits?.maxPerSecond ?? 0, limitNote(input.limits?.maxPerSecond, " yêu cầu/giây") || "");
       perMinute.set(num(input.rate?.rpm), limitNote(input.limits?.maxPerMinute, ""), "ok");
+      perMinute.setBar(input.rate?.rpm || 0, input.limits?.maxPerMinute ?? 0, limitNote(input.limits?.maxPerMinute, " yêu cầu/phút") || "");
       oldest.set(ms(input.oldestQueuedMs) || "—", "", input.oldestQueuedMs > 30000 ? "warn" : "ok");
       latency.set(ms(input.latency?.p95Ms) || "—", "", "ok");
     },
   };
 }
 
-export function mount() {
+export function mount({ route, setTitle }) {
   const hero = createHero();
   const share = (key) => ({ totals }) => (totals?.received ? ratio(totals[key], totals.received) : null);
   const totals = createFacts([
@@ -52,38 +54,40 @@ export function mount() {
     ["Lượt gửi lại", ({ totals }) => num(totals?.retried)],
   ], "Từ lúc khởi động");
   const latency = createFacts(latencyRows((input) => input.latency, ms), "Thời gian xử lý");
-  const charts = chartGroup(["rates", "load", "errors"]);
   const errors = errorsPane("Lỗi", { area: "request", level: "error" });
   const settings = settingsPane("input");
-  const requests = requestTable(["at", "id", "state", "model", "queued", "elapsed", "status", "error"]);
+  const requests = requestTable(["at", "state", "model", "queued", "elapsed", "status", "error"]);
   const watch = watchRequests((rows) => requests.update(rows));
-  let paused = false;
-  const pause = button("Tạm dừng nhận", async () => {
-    if (!paused && !(await confirmAction("Tạm dừng nhận yêu cầu", "Yêu cầu mới phải chờ trong hàng đợi cho tới khi bạn cho nhận lại. Yêu cầu đang chạy không bị ảnh hưởng.", "Tạm dừng", false))) return;
-    await attempt(pause, () => api("queue", { action: paused ? "resume" : "pause" }), paused ? "Đã nhận lại yêu cầu." : "Đã tạm dừng nhận.");
-    refresh();
-  });
-  return {
-    title: "Relay đầu vào",
-    links: [link("Cấu hình đầu vào", configHref("input"))],
-    actions: [pause],
-    root: h("div", { class: "hop-page" },
+  let view;
+  const stage = createStage({
+    page: "input", title: "Relay đầu vào", area: "input",
+    onTitle: (title) => { view.title = title; setTitle(title); },
+    monitor: h("div", { class: "hop-page" },
       hero.root,
-      h("div", { class: "columns two" }, pane("Từ lúc khởi động", {}, totals.root), pane("Thời gian xử lý", {}, latency.root)),
-      charts.root,
+      h("p", { class: "page-note" }, "Yêu cầu từ ứng dụng đi qua đây trước khi sang 9Router. Số liệu tính từ lúc khởi động; biểu đồ theo thời gian ở mục Biểu đồ."),
+      createSection("Từ lúc khởi động", {}, totals.root).root,
+      createSection("Thời gian xử lý", {}, latency.root).root,
       h("div", { class: "split" }, pane("Yêu cầu gần đây", { links: [link("Lọc và xem đủ", "#requests")] }, requests.root), h("div", { class: "side" }, errors.root, settings.root))),
+  });
+  view = {
+    title: "Relay đầu vào",
+    root: stage.root,
+    route(next) {
+      stage.show(next.args[0] === "config" ? "config" : "monitor", next);
+      view.title = stage.title();
+      return true;
+    },
     update({ snapshot }) {
       const input = snapshot?.input;
       if (!input) return;
-      paused = !!input.paused;
-      pause.textContent = paused ? "Nhận lại yêu cầu" : "Tạm dừng nhận";
       hero.update(input);
       totals.update(input);
       latency.update(input);
       errors.update(input.errors);
       watch.update(snapshot);
-      charts.update(snapshot.series);
     },
-    destroy() { watch.stop(); charts.destroy(); settings.destroy(); },
+    destroy() { watch.stop(); settings.destroy(); stage.destroy(); },
   };
+  view.route(route);
+  return view;
 }

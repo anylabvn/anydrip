@@ -84,8 +84,9 @@ export function createChart({ title, lines, format, whole = false }) {
       nodes.push(svg("text", { x: x(time), y: height - 4, "text-anchor": anchor }, clock(time, last - first < 300000)));
     }
     const slot = ((width - LEFT - RIGHT) * step) / (last - first);
-    for (const line of lines)
+    for (const line of lines) {
       nodes.push(svg("path", { class: (line.bars ? "bars line-" : "line line-") + line.tone, d: line.bars ? barPath(line, x, y, Math.min(slot, 8)) : linePath(line, x, y) }));
+    }
     cursor = svg("line", { class: "cursor", y1: TOP, y2: height - BOTTOM, visibility: "hidden" });
     nodes.push(cursor);
     plot.replaceChildren(...nodes);

@@ -1,4 +1,5 @@
 import { h, button } from "../lib/dom.js";
+import { withSpin } from "../lib/spin.js";
 import { openDialog } from "../lib/dialog.js";
 import { checkValue, display, same } from "./validate.js";
 
@@ -15,7 +16,7 @@ function integerEditor(spec, input) {
     node.value = next;
     input(next);
   });
-  return { node, show: (value) => { if (toNumber(node.value) !== value) node.value = value ?? ""; } };
+  return { node: withSpin(node, { min: spec.min ?? -Infinity, max: spec.max ?? Infinity, step: 1 }), focus: node, show: (value) => { if (toNumber(node.value) !== value) node.value = value ?? ""; } };
 }
 function textEditor(spec, input) {
   const node = h("input", { type: "text", spellcheck: "false", autocomplete: "off", oninput: () => input(node.value) });

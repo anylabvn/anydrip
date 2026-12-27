@@ -5,7 +5,7 @@ const STEP = 5;
 const latency = (base, count) => (count ? { count, avgMs: base, p50Ms: base * 0.8, p95Ms: base * 2.4, p99Ms: base * 3.9, maxMs: base * 6.2 } : null);
 const wave = (index, period, low, high) => low + ((Math.sin(index / period) + 1) / 2) * (high - low);
 const pad = (value) => String(value).padStart(2, "0");
-const models = ["qwen3-coder-480b", "deepseek-v3.2", "glm-4.7", "kimi-k2-thinking"];
+const models = ["big-pickle", "deepseek-v4.1-flash-free", "mimo-v2.6-flash-free", "jev-1.13-free"];
 
 const sourceNames = ["noi-bo", "cong-khai-a", "kho-cu"];
 const reasons = {
@@ -34,7 +34,7 @@ export function createData(scenario) {
 
   function makeFleet(id, name, count, phase, extra = {}) {
     const free = proxies.filter((proxy) => proxy.state === "usable" && !fleets.some((fleet) => fleet.members.some((member) => member.proxy === proxy.url)));
-    const key = "Kiểm tra khoá trong ANYDRIP_KEY_QWEN rồi bấm thử lại.";
+    const key = "Kiểm tra khoá trong ANYDRIP_KEY_OPENCODE rồi bấm thử lại.";
     const members = Array.from({ length: count }, (_, index) => {
       let state = "ready", reason = "", action = "";
       if (phase === "blocked") [state, reason, action] = ["auth", "Dịch vụ AI từ chối khoá hoặc quyền (mã 401).", key];
@@ -45,18 +45,19 @@ export function createData(scenario) {
       // null: the user has to act; 0: being worked on, no fixed time; a tick: the wait ends then.
       const next = state === "cooldown" ? Date.now() + 30e3 : ["auth", "broken", "no_key"].includes(state) ? null : 0;
       return { id: `${id}-${index + 1}`, name: `${name}-${pad(index + 1)}`, clientId: "c-" + (7919 * (index + 3)).toString(16) + "a41f", machineId: "m-" + (104729 * (index + 5)).toString(16), proxy: used ? free[index]?.url || "" : "",
-        state, reason, action, nextAttemptAt: next, keyEnv: "ANYDRIP_KEY_QWEN_" + (index + 1), createdAt: Date.now() - 7200e3 + index * 60e3, replaces: null, connectionId: used ? `conn-${id}-${index}` : "", lastOkAt: used ? Date.now() - index * 9000 : 0, requests: used ? 240 + index * 17 : 0, failures: state === "ready" ? index % 3 : used ? 9 : 0, p95Ms: used ? 1300 + index * 40 : null };
+        state, reason, action, nextAttemptAt: next, keyEnv: "ANYDRIP_KEY_OPENCODE_" + (index + 1), createdAt: Date.now() - 7200e3 + index * 60e3, replaces: null, connectionId: used ? `conn-${id}-${index}` : "", lastOkAt: used ? Date.now() - index * 9000 : 0, requests: used ? 240 + index * 17 : 0, failures: state === "ready" ? index % 3 : used ? 9 : 0, p95Ms: used ? 1300 + index * 40 : null };
     });
     const reason = { paused: { code: "paused", message: "Nhóm đang tạm dừng.", action: "Bấm chạy tiếp." }, blocked: { code: "auth_failed", message: "Dịch vụ AI từ chối khoá hoặc quyền (mã 401).", action: key }, degraded: { code: "proxy_shortage", message: "Chưa đủ proxy đạt kiểm tra, đang tìm thêm." }, supplying: { code: "proxy_shortage", message: "Chưa đủ proxy đạt kiểm tra, đang tìm thêm." } }[phase] || null;
     return { id, name, enabled: phase !== "paused", count, combo: { name: name + "-combo", strategy: "round-robin" },
-      upstream: { kind: "openai-compatible", apiType: "chat", baseUrl: "https://api.example.test/v1", keyEnv: "ANYDRIP_KEY_QWEN_{n}", models: models.slice(0, 2) }, proxy: { mode: "exclusive", protocols: [] },
+      upstream: { kind: "openai-compatible", apiType: "chat", baseUrl: "https://opencode.ai/zen/v1", keyEnv: "ANYDRIP_KEY_OPENCODE_{n}", models: models.slice(0, 2) }, proxy: { mode: "exclusive", protocols: [] },
       identity: { clientHeader: "X-AnyDrip-Client-Id", machineHeader: "X-AnyDrip-Machine-Id", userAgent: "" }, recovery: {},
+      provider: { name, baseUrl: "http://127.0.0.1:20130/bridge/" + id + "/v1", registered: true },
       phase, ready: members.filter((member) => member.state === "ready").length, desired: count, reason,
       nextAttemptAt: ["degraded", "supplying"].includes(phase) ? Date.now() + 24e3 : ["blocked", "paused"].includes(phase) ? null : 0, removing: false, replacements: [], members, ...extra };
   }
   const fleets = [];
   if (!empty) {
-    fleets.push(makeFleet("f1", "qwen", memberCount, blocked ? "blocked" : degraded ? "degraded" : "ready"));
+    fleets.push(makeFleet("f1", "opencode", memberCount, blocked ? "blocked" : degraded ? "degraded" : "ready"));
     fleets.push(makeFleet("f2", "du-phong", 2, "paused"));
   }
   if (degraded) {
@@ -64,14 +65,14 @@ export function createData(scenario) {
     const [fleet] = fleets, [first, old, limited, refused, broken] = fleet.members, busy = { proxy: old.proxy, connectionId: "conn-f1-1", requests: 200, failures: 7, lastOkAt: Date.now() - 300e3 };
     Object.assign(old, { state: "replacing", reason: "Provider hỏng đang được thay bằng provider mới.", nextAttemptAt: 0 });
     Object.assign(limited, { state: "cooldown", reason: "Dịch vụ AI báo gửi quá nhanh, đang chờ hết thời gian.", nextAttemptAt: Date.now() + 30e3 });
-    Object.assign(refused, busy, { state: "auth", reason: "Dịch vụ AI từ chối khoá hoặc quyền (mã 403).", action: "Kiểm tra khoá trong ANYDRIP_KEY_QWEN_4 rồi bấm thử lại.", nextAttemptAt: null, connectionId: "conn-f1-3", proxy: proxies[3].url });
+    Object.assign(refused, busy, { state: "auth", reason: "Dịch vụ AI từ chối khoá hoặc quyền (mã 403).", action: "Kiểm tra khoá trong ANYDRIP_KEY_OPENCODE_4 rồi bấm thử lại.", nextAttemptAt: null, connectionId: "conn-f1-3", proxy: proxies[3].url });
     Object.assign(broken, busy, { state: "broken", reason: "Provider bị hỏng nhưng đã hết số lần thay mới trong giờ này.", action: "Kiểm tra nguyên nhân rồi bấm thử lại.", nextAttemptAt: null, connectionId: "conn-f1-4", proxy: proxies[300].url });
     first.replaces = "f1-old-1";
     // A successor is a whole new provider: its own usable proxy and its own identity, never the ones of the old one.
     const taken = new Set(fleet.members.map((member) => member.proxy));
     const spare = proxies.find((proxy) => proxy.state === "usable" && !taken.has(proxy.url));
-    fleet.members.push({ id: "f1-9", name: "qwen-09", clientId: "c-4d9e2b7f", machineId: "m-8a31c05e", proxy: spare.url, state: "standby",
-      reason: "Đang chuẩn bị và thử provider thay thế.", action: "", nextAttemptAt: 0, keyEnv: "ANYDRIP_KEY_QWEN_9", replaces: old.id, createdAt: Date.now() - 20e3,
+    fleet.members.push({ id: "f1-9", name: "opencode-09", clientId: "c-4d9e2b7f", machineId: "m-8a31c05e", proxy: spare.url, state: "standby",
+      reason: "Đang chuẩn bị và thử provider thay thế.", action: "", nextAttemptAt: 0, keyEnv: "ANYDRIP_KEY_OPENCODE_9", replaces: old.id, createdAt: Date.now() - 20e3,
       requests: 0, failures: 0, lastOkAt: 0, p95Ms: null, connectionId: "" });
     fleet.replacements = [{ at: Date.now() - 3400e3, oldId: "f1-old-0", newId: "f1-old-1", reason: "errors" }, { at: Date.now() - 900e3, oldId: "f1-old-1", newId: first.id, reason: "proxy" }];
     fleet.ready = 1;
@@ -106,7 +107,7 @@ export function createData(scenario) {
   function problems() {
     const since = Date.now() - 372e3;
     if (blocked) return [
-      { severity: "error", area: "fleet", fleet: "f1", message: "Nhóm qwen dừng: dịch vụ AI từ chối khóa (HTTP 401).", action: "Sửa giá trị biến ANYDRIP_KEY_QWEN rồi chọn Thử lại ngay trong trang nhóm.", since },
+      { severity: "error", area: "fleet", fleet: "f1", message: "Nhóm opencode dừng: dịch vụ AI từ chối khóa (HTTP 401).", action: "Sửa giá trị biến ANYDRIP_KEY_OPENCODE rồi chọn Thử lại ngay trong trang nhóm.", since },
       { severity: "error", area: "supply", message: "Không có proxy nào dùng được, cần 8.", action: "Thêm nguồn proxy hoặc duyệt proxy đang chờ.", since },
       { severity: "warn", area: "router", message: "Chưa đăng nhập được trang quản trị 9Router.", action: "Mở Ứng dụng và 9Router, chọn Đăng nhập.", since }];
     if (degraded) return [{ severity: "warn", area: "supply", message: "Thiếu 4 proxy so với nhu cầu, đang kiểm tra 8 proxy.", action: "", since }];
@@ -120,12 +121,12 @@ export function createData(scenario) {
     const some = (values) => (empty ? Object.fromEntries(Object.keys(values).map((key) => [key, 0])) : values), rate = { rps: last?.inRps ?? 0, rpm: empty ? 0 : 118 };
     return {
       at: Date.now(), startedAt: started, uptimeMs: Date.now() - started, process: { cpu: 1.7, ramMiB: 64 },
-      input: { baseUrl: "http://127.0.0.1:20128/v1", paused, draining: false, active: live.filter((row) => row.state === "active").length, queued: live.filter((row) => row.state === "queued").length, oldestQueuedMs: empty ? null : 210, limits: { active: 8, queue: 100, maxPerSecond: 10, maxPerMinute: 0 }, rate,
+      input: { baseUrl: "http://127.0.0.1:20129/v1", paused, draining: false, active: live.filter((row) => row.state === "active").length, queued: live.filter((row) => row.state === "queued").length, oldestQueuedMs: empty ? null : 210, limits: { active: 8, queue: 100, maxPerSecond: 10, maxPerMinute: 0 }, rate,
         totals: some({ received: 18240, accepted: 18224, ok: 18090, failed: 121, rejected: 16, cancelled: 13, retried: 209 }), latency: latency(1240, empty ? 0 : 500), errors, rejections: [], requests: live },
-      router: { url: "http://127.0.0.1:20129", reachable: true, authenticated: !blocked, version: "0.6.5", active: empty ? 0 : 3, limit: 8, rate, totals: some({ attempts: 18449, ok: 18240, failed: 209, cancelled: 0, retried: 209 }), latency: latency(1180, empty ? 0 : 500), errors: errors.slice(0, 2), circuits: degraded ? [{ scope: "provider:f1-4", blockedMs: 9000, status: 503 }] : [] },
+      router: { url: "http://127.0.0.1:20128", reachable: true, authenticated: !blocked, version: "0.6.5", active: empty ? 0 : 3, limit: 8, rate, totals: some({ attempts: 18449, ok: 18240, failed: 209, cancelled: 0, retried: 209 }), latency: latency(1180, empty ? 0 : 500), errors: errors.slice(0, 2), circuits: degraded ? [{ scope: "provider:f1-4", blockedMs: 9000, status: 503 }] : [] },
       output: { http: { active: empty ? 0 : 2, limit: 192, rate, totals: some({ received: 19040, accepted: 19022, rejected: 18, attempts: 19022, ok: 18800, failed: 222, cancelled: 4 }), latency: latency(1010, empty ? 0 : 500), errors: errors.slice(0, 1), rejections: [] },
         tunnel: { active: empty ? 0 : 7, limit: 1024, totals: some({ requests: 9120, accepted: 9120, rejected: 0, opened: 9058, failed: 62, completed: 9051, warmHits: 6200 }), setup: latency(180, empty ? 0 : 300), warm: { ready: empty ? 0 : 5, pending: 1, target: empty ? 0 : 6 },
-          routes: fleets.flatMap((fleet) => fleet.members.filter((member) => member.proxy).map((member, index) => ({ target: "api.example.test:443", proxy: member.proxy, state: index % 6 === 5 ? "cooldown" : index % 4 === 3 ? "recovering" : "ready", blockedUntil: index % 6 === 5 ? Date.now() + 30e3 : 0, failures: 0, inFlight: index % 3, connected: 320 + index * 11, failed: index % 4, ewmaMs: 160 + index * 21, bytesUp: 4e6 + index * 91000, bytesDown: 9e7 + index * 1310000, lastError: index % 4 ? "connect_failed" : "", lastAt: Date.now() - index * 3100 }))), errors: empty ? [] : [{ code: "connect_timeout", count: 51, lastAt: Date.now() - 65e3 }], rejections: [] } },
+          routes: fleets.flatMap((fleet) => fleet.members.filter((member) => member.proxy).map((member, index) => ({ target: "opencode.ai:443", proxy: member.proxy, state: index % 6 === 5 ? "cooldown" : index % 4 === 3 ? "recovering" : "ready", blockedUntil: index % 6 === 5 ? Date.now() + 30e3 : 0, failures: 0, inFlight: index % 3, connected: 320 + index * 11, failed: index % 4, ewmaMs: 160 + index * 21, bytesUp: 4e6 + index * 91000, bytesDown: 9e7 + index * 1310000, lastError: index % 4 ? "connect_failed" : "", lastAt: Date.now() - index * 3100 }))), errors: empty ? [] : [{ code: "connect_timeout", count: 51, lastAt: Date.now() - 65e3 }], rejections: [] } },
       supply: { total: proxies.length, usable, demand, reserve: 3, deficit: Math.max(0, demand - usable), checking: empty ? 0 : 8, byState: count(proxies.map((proxy) => proxy.state)), byProtocol: count(proxies.map((proxy) => proxy.protocol)), usableByProtocol: count(proxies.filter((proxy) => proxy.state === "usable").map((proxy) => proxy.protocol)), bySource: count(proxies.flatMap((proxy) => proxy.sources)), rates: { checkedPerMinute: empty ? 0 : 84 } },
       fleets: fleets.map(({ id, name, enabled, combo, phase, ready, desired, reason, nextAttemptAt }) => ({ id, name, enabled, combo, phase, ready, desired, reason, nextAttemptAt })), problems: problems(), series: points,
     };
@@ -144,7 +145,7 @@ export function createData(scenario) {
     const steps = requests().filter((row) => row.over).slice(0, 4).flatMap(spans);
     const others = Array.from({ length: 700 }, (_, back) => {
       const n = now - back, area = ["tunnel", "supply", "fleet", "system", "trace"][n % 5], proxy = proxies[n % 60].url, base = { id: n * 3000, at: n * 3000, area, level: "info" };
-      if (area === "tunnel") return n % 3 ? { ...base, event: "tunnel_open", provider: "f1-1", fleet: "f1", proxy, target: "api.example.test:443", setupMs: 210 } : { ...base, event: "route_failed", level: "warn", provider: "f1-2", fleet: "f1", proxy, target: "api.example.test:443", error: "connect_timeout" };
+      if (area === "tunnel") return n % 3 ? { ...base, event: "tunnel_open", provider: "f1-1", fleet: "f1", proxy, target: "opencode.ai:443", setupMs: 210 } : { ...base, event: "route_failed", level: "warn", provider: "f1-2", fleet: "f1", proxy, target: "opencode.ai:443", error: "connect_timeout" };
       if (area === "supply") return { ...base, event: "proxy_state", proxy, from: "stale", to: "usable" };
       if (area === "fleet") return n % 4 ? { ...base, event: "proxy_bound", fleet: "f1", provider: "f1-3", proxy } : { ...base, event: "member_cooldown", level: "error", fleet: "f1", provider: "f1-4", status: 429 };
       if (area === "trace") return { ...base, hop: "tunnel", name: "dial", status: "error", level: "error", error: "connect_timeout", proxy, ms: 3000, trace: "" };

@@ -8,6 +8,7 @@ import { spanText } from "../lib/event-text.js";
 import { finishedRequests, watchRequests } from "../lib/requests.js";
 import { api } from "../lib/api.js";
 import { every } from "../lib/poll.js";
+import { createRows, createSection } from "../lib/section.js";
 import { eventsHref, fleetHref, traceHref } from "../shell/routes.js";
 import { requestTable } from "./shared.js";
 import { eventTable } from "./event-table.js";
@@ -21,7 +22,7 @@ function spanTable(scale) {
     key: (row) => row.key, label: "Các bước của yêu cầu",
     rowClass: (row) => (row.match === "inferred" ? "loose" : ""),
     columns: [
-      { id: "hop", label: "Bước", width: 178, get: (row) => ({ text: "\u2002".repeat(depth[row.hop] ?? 0) + spanText(row) + (row.attempt > 1 ? ", lần " + row.attempt : ""), title: label("hop", row.hop) + ": " + row.name }) },
+      { id: "hop", label: "Bước", width: 164, get: (row) => ({ text: "\u2002".repeat(depth[row.hop] ?? 0) + spanText(row) + (row.attempt > 1 ? ", lần " + row.attempt : ""), title: label("hop", row.hop) + ": " + row.name }) },
       { id: "bar", label: scale, min: 120, make: () => h("div", { class: "bar-track" }, h("i")), refresh(node, row) {
         const bar = node.firstChild;
         bar.style.left = row.left + "%";
@@ -29,14 +30,14 @@ function spanTable(scale) {
         bar.className = row.status === "error" ? "failed" : "";
         node.title = "Bắt đầu sau " + ms(row.offset) + ", kéo dài " + ms(row.ms);
       } },
-      { id: "ms", label: "Kéo dài", width: 62, num: true, get: (row) => ms(row.ms) },
-      { id: "via", label: "Qua", width: 146, get: (row) => {
+      { id: "ms", label: "Kéo dài", width: 66, num: true, get: (row) => ms(row.ms) },
+      { id: "via", label: "Qua", width: 140, get: (row) => {
         const member = findMember(row.provider);
         if (row.proxy) return proxyCell(row.proxy);
         return row.provider ? { text: member?.name || row.provider, href: member && fleetHref(member.fleet) } : blank;
       } },
-      { id: "error", label: "Kết quả", width: 132, get: (row) => (row.status === "error" ? { text: errorText(row.error || "error"), tone: "error", title: row.error } : { text: "Đạt", tone: "ok" }) },
-      { id: "match", label: "Liên kết", width: 74, get: (row) => ({ ...badge("match", row.match || "exact"), title: row.match ? "9Router không gửi lại mã yêu cầu. Đây là bước duy nhất khớp về thời gian." : "Mang đúng mã yêu cầu" }) },
+      { id: "error", label: "Kết quả", width: 128, get: (row) => (row.status === "error" ? { text: errorText(row.error || "error"), tone: "error", title: row.error } : { text: "Đạt", tone: "ok" }) },
+      { id: "match", label: "Liên kết", width: 90, get: (row) => ({ ...badge("match", row.match || "exact"), title: row.match ? "9Router không gửi lại mã yêu cầu. Đây là bước duy nhất khớp về thời gian." : "Mang đúng mã yêu cầu" }) },
     ],
   });
 }
@@ -48,11 +49,21 @@ export function mount({ route }) {
   const find = h("form", { class: "toolbar", onsubmit: (event) => { event.preventDefault(); if (search.value.trim()) location.hash = traceHref(search.value.trim()); } }, search, h("button", { type: "submit" }, "Tìm"));
   const start = h("span", null, "0"), end = h("span");
   const spans = spanTable(h("span", { class: "scale" }, start, end));
-  const heading = h("h2"), facts = h("p", { class: "note" }), problem = h("p", { class: "reason tone-error", hidden: true }), message = h("p", { class: "empty" });
-  const events = eventTable({ skip: ["trace"], empty: "Không có sự kiện nào gắn với yêu cầu này." });
+  const heading = h("h2"), state = h("span", { class: "pill" }, h("b")), problem = h("p", { class: "reason tone-error", hidden: true }), message = h("p", { class: "empty" });
+  const facts = createRows([
+    ["Lúc", (row) => row.at],
+    ["Ứng dụng", (row) => row.harness],
+    ["Mô hình", (row) => row.model],
+    ["HTTP", (row) => row.status],
+    ["Mất", (row) => row.ms],
+  ], "Yêu cầu");
+  const steps = createSection("Các bước của yêu cầu", {}, spans.root);
+  const events = eventTable({ skip: ["trace", "proxy"], empty: "Không có sự kiện nào gắn với yêu cầu này." });
   const all = link("Mở trong Sự kiện", "#events");
   const loose = h("p", { class: "note", hidden: true }, "Bước ghi Suy đoán không mang mã yêu cầu, nên có thể thuộc yêu cầu khác.");
-  const content = h("div", { class: "trace-detail" }, h("header", null, heading, h("div", { class: "pane-tools" }, button("Chép mã", () => navigator.clipboard.writeText(id).catch(() => {})))), facts, problem, spans.root, loose,
+  const content = h("div", { class: "trace-detail" },
+    h("header", null, heading, state, h("div", { class: "pane-tools" }, button("Chép mã", () => navigator.clipboard.writeText(id).catch(() => {})))),
+    facts.root, problem, steps.root, loose,
     pane("Sự kiện liên quan", { links: [all], className: "grow" }, events.root));
 
   // Every step is stored when it ends, so a running request shows only the steps already finished.
@@ -67,9 +78,14 @@ export function mount({ route }) {
     spans.update(rows, "Chưa có bước nào xong.");
     loose.hidden = !rows.some((row) => row.match === "inferred");
     const [final] = finishedRequests(log), last = final || known.find((row) => row.id === id);
-    setText(heading, "Yêu cầu " + id);
-    setText(facts, [fullTime(whole?.at ?? last?.at), last?.harness, last?.model && "mô hình " + last.model, last?.status && "HTTP " + last.status, whole ? "mất " + ms(whole.ms) : final ? "mất " + ms(final.elapsedMs) : "đang chạy"].filter(Boolean).join(", "));
     const error = whole?.error || final?.error;
+    setText(heading, "Yêu cầu " + id);
+    state.className = "pill " + (error ? "error" : final ? "ok" : "info");
+    setText(state.firstChild, error ? "Lỗi" : final ? "Xong" : "Đang chạy");
+    facts.update({
+      at: fullTime(whole?.at ?? last?.at), harness: last?.harness, model: last?.model,
+      status: last?.status || null, ms: whole ? ms(whole.ms) : final ? ms(final.elapsedMs) : "đang chạy",
+    });
     problem.hidden = !error;
     setText(problem, error ? errorText(error) : "");
     settled = !!(whole && final);
@@ -109,7 +125,7 @@ export function mount({ route }) {
   const stop = every(READ_MS, () => read());
   return {
     title: "Theo vết yêu cầu",
-    root: h("div", { class: "trace-page" }, h("section", { class: "pane trace-list", "aria-label": "Yêu cầu gần đây" }, find, recent.root), h("section", { class: "pane grow", "aria-label": "Đường đi của yêu cầu" }, message, content)),
+    root: h("div", { class: "trace-page" }, h("section", { class: "pane trace-list", "aria-label": "Yêu cầu gần đây" }, find, recent.root), h("section", { class: "trace-main", "aria-label": "Đường đi của yêu cầu" }, message, content)),
     update({ snapshot }) { watch.update(snapshot); },
     route(next) { open(next); return true; },
     destroy() { stop(); watch.stop(); turn++; },

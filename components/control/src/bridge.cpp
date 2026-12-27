@@ -155,6 +155,20 @@ void admit(ControlContext &c, const std::weak_ptr<Client> &weak, const Incoming 
     // With proveBeforeServing, unproven members never see client traffic, only their own probe.
     const bool proveRequired = state->fleet.recovery(FleetDefaults::from(*c.settings)).proveBeforeServing;
     const auto probeId = header(peer->headers, "x-anydrip-probe");
+    // 9Router asks the bridge for a provider's model list; the fleet already declares it. Answering
+    // here keeps the list exact and never calls the upstream just to list models, which would loop
+    // when the upstream is the same 9Router. A probe still goes to the upstream to prove the path.
+    if (models && probeId.empty()) {
+        J list = J::array();
+        for (const auto &model : fleet.models)
+            list.push_back({{"id", model}, {"object", "model"}, {"owned_by", fleet.name}});
+        const auto body = dump(J{{"object", "list"}, {"data", list}});
+        asio::post(c.io, [&c, weak, body = std::move(body), flag = c.alive] {
+            if (auto client = weak.lock(); client && *flag)
+                client->reply(200, body);
+        });
+        return;
+    }
     std::vector<const Member *> pool;
     if (!probeId.empty()) {
         for (const auto &member : state->members)

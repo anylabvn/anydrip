@@ -1,13 +1,15 @@
 import { h, button } from "../lib/dom.js";
 import { createFacts } from "../lib/facts.js";
-import { pane, link } from "../lib/pane.js";
+import { pane } from "../lib/pane.js";
 import { ago, fullTime, num, span } from "../lib/format.js";
 import { api } from "../lib/api.js";
 import { every } from "../lib/poll.js";
 import { attempt, confirmAction, openDialog } from "../lib/dialog.js";
 import { currentTheme, setTheme, themes } from "../lib/theme.js";
 import { field } from "../lib/form.js";
-import { configHref } from "../shell/routes.js";
+import { createStage } from "../lib/stage.js";
+import { createPill } from "../lib/cards.js";
+import { routerState } from "../shell/statusbar.js";
 import { settingsPane } from "./shared.js";
 
 const READ_MS = 3000;
@@ -17,7 +19,7 @@ const LONG_MS = 180000;
 // Without its own process manager AnyDrip can neither update 9Router nor restart anything.
 const outside = (item) => item.managed === false && { text: "Không quản lý", tone: "muted" };
 
-export function mount() {
+export function mount({ route, setTitle }) {
   let status = null, snapshot = null;
   const app = createFacts([
     ["Khởi động lúc", ({ startedAt }) => fullTime(startedAt)], ["Đã chạy", ({ uptimeMs }) => span(uptimeMs)],
@@ -29,6 +31,7 @@ export function mount() {
     ["Phiên bản", (item) => item.version || snapshot?.router?.version], ["Bản mới nhất", (item) => outside(item) || item.latest || { text: "Chưa kiểm tra", tone: "muted" }], ["Bản trước", (item) => outside(item) || item.previous || { text: "Không có", tone: "muted" }],
     ["Tìm bản mới", (item) => outside(item) || (item.checked ? { text: ago(new Date(item.checked).getTime()), title: String(item.checked) } : { text: "Chưa lần nào", tone: "muted" })],
   ], "9Router");
+  const appPill = createPill("AnyDrip"), routerPill = createPill("9Router"), loginPill = createPill("Đăng nhập quản trị");
   const fault = h("p", { class: "reason tone-error", role: "alert", hidden: true });
   // What the supervisor answered is the new state, so the page shows it before the next poll.
   const apply = (next) => { if (next && next.managed !== undefined) { status = next; paint(); } };
@@ -62,6 +65,7 @@ export function mount() {
   function paint() {
     if (!status) return;
     router.update(status);
+    routerPill.set(status.managed === false ? { text: "Chạy bên ngoài", tone: "" } : status.running ? { text: "Đang chạy", tone: "ok" } : { text: "Đã dừng", tone: "error" });
     fault.hidden = !status.fault;
     fault.textContent = status.fault || "";
     const managed = status.managed !== false;
@@ -79,15 +83,32 @@ export function mount() {
     paint();
   }
   const end = every(READ_MS, read);
-  return {
-    title: "Ứng dụng và 9Router",
-    links: [link("Cấu hình hệ thống", configHref("system"))],
-    root: h("div", { class: "hop-page" }, fault,
+  let view;
+  const stage = createStage({
+    page: "system", title: "Ứng dụng và 9Router", area: "system",
+    onTitle: (title) => { view.title = title; setTitle(title); },
+    monitor: h("div", { class: "hop-page" },
+      h("p", { class: "page-note" }, "AnyDrip chạy relay và giữ 9Router; trang này cho biết tiến trình, phiên bản và cách đăng nhập."),
+      h("div", { class: "pills" }, appPill.node, routerPill.node, loginPill.node),
+      fault,
       h("div", { class: "columns three grow" },
         pane("AnyDrip", {}, app.root, h("div", { class: "pane-actions" }, restartApp, h("label", { class: "inline" }, "Màu giao diện", theme))),
         pane("9Router", {}, router.root, h("div", { class: "pane-actions" }, login, start, stop, restart, check, update, rollback, dashboard)), settings.root)),
+  });
+  view = {
+    title: "Ứng dụng và 9Router",
+    root: stage.root,
+    route(next) {
+      stage.show(next.args[0] === "config" ? "config" : "monitor", next);
+      view.title = stage.title();
+      return true;
+    },
     update(store) {
       snapshot = store.snapshot;
+      appPill.set(store.connected === false ? { text: "Mất kết nối", tone: "error" } : store.connected === null ? { text: "Đang kết nối", tone: "" } : { text: "Đã kết nối", tone: "ok" });
+      const auth = snapshot?.router?.authenticated;
+      loginPill.set(auth == null ? { text: "", tone: "" } : auth ? { text: "Đã đăng nhập", tone: "ok" } : { text: "Chưa đăng nhập", tone: "warn" });
+      if (!status) routerPill.set(routerState(snapshot?.router));
       if (snapshot) {
         app.update(snapshot);
         const url = snapshot.router?.url || "";
@@ -96,6 +117,8 @@ export function mount() {
       }
       if (status) router.update(status);
     },
-    destroy() { end(); settings.destroy(); },
+    destroy() { end(); settings.destroy(); stage.destroy(); },
   };
+  view.route(route);
+  return view;
 }

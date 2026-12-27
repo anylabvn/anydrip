@@ -8,13 +8,14 @@ import { attempt, confirmAction, openDialog, toast } from "../lib/dialog.js";
 import { configHref, hashFor } from "../shell/routes.js";
 import { field } from "../lib/form.js";
 import { badge, protocols } from "../lib/labels.js";
+import { createPill } from "../lib/cards.js";
 
 const READ_MS = 3000;
 
 export function mount() {
   const run = async (event, action, name, done) => { await attempt(event.currentTarget, () => api("sources", { action, name }), done); read(); };
   const buttons = {
-    id: "act", label: "", width: 150,
+    id: "act", label: "", width: 120,
     make: (row, current) => h("span", { class: "row-actions" },
       button("Tải", (event) => run(event, "fetch", current().name, "Đang tải nguồn.")), button("Sửa", () => edit(current())),
       button("Xóa", async (event) => {
@@ -25,23 +26,30 @@ export function mount() {
   const table = createTable({
     key: (row) => row.name, label: "Nguồn proxy", empty: "Chưa có nguồn nào. Thêm nguồn để AnyDrip tự tìm proxy.", sort: { id: "name", dir: "asc" },
     columns: [
-      { id: "name", label: "Nguồn", width: 110, get: (row) => ({ text: row.name, href: hashFor("inventory", [], { source: row.name }), title: row.url }), sort: (row) => row.name },
-      { id: "status", label: "Trạng thái", width: 84, get: (row) => badge("source", row.status), sort: (row) => row.status },
-      { id: "enabled", label: "Tự tải", width: 60, get: (row) => (row.enabled ? { text: "Bật", tone: "ok" } : { text: "Tắt", tone: "muted" }), sort: (row) => +row.enabled },
-      { id: "trusted", label: "Tin cậy", width: 64, get: (row) => (row.trusted ? { text: "Có", tone: "ok" } : { text: "Không", tone: "muted" }), sort: (row) => +row.trusted },
-      { id: "protocol", label: "Loại", width: 62, get: (row) => row.protocol.toUpperCase() },
+      { id: "name", label: "Nguồn", width: 100, get: (row) => ({ text: row.name, href: hashFor("inventory", [], { source: row.name }), title: row.url }), sort: (row) => row.name },
+      { id: "status", label: "Trạng thái", width: 86, get: (row) => badge("source", row.status), sort: (row) => row.status },
+      { id: "enabled", label: "Tự tải", width: 56, get: (row) => (row.enabled ? { text: "Bật", tone: "ok" } : { text: "Tắt", tone: "muted" }), sort: (row) => +row.enabled },
+      { id: "trusted", label: "Tin cậy", width: 68, get: (row) => (row.trusted ? { text: "Có", tone: "ok" } : { text: "Không", tone: "muted" }), sort: (row) => +row.trusted },
+      { id: "protocol", label: "Loại", width: 56, get: (row) => row.protocol.toUpperCase() },
       { id: "fetched", label: "Tải lần cuối", width: 100, num: true, get: (row) => (row.fetchedAt ? { text: ago(row.fetchedAt), title: fullTime(row.fetchedAt) } : { text: "Chưa lần nào", tone: "muted" }), sort: (row) => row.fetchedAt },
-      { id: "next", label: "Tải tiếp", width: 92, num: true, get: (row) => (row.nextFetchAt ? { text: until(row.nextFetchAt), title: fullTime(row.nextFetchAt) } : { text: "Không hẹn", tone: "muted" }), sort: (row) => row.nextFetchAt },
-      { id: "listed", label: "Trong nguồn", title: "Số proxy có trong danh sách lần tải cuối", width: 90, num: true, get: (row) => num(row.yield.listed), sort: (row) => row.yield.listed },
-      { id: "held", label: "Đang giữ", title: "Số proxy của nguồn này còn trong danh sách của AnyDrip", width: 68, num: true, get: (row) => num(row.yield.held), sort: (row) => row.yield.held },
-      { id: "checked", wide: true, label: "Đã kiểm tra", width: 82, num: true, get: (row) => num(row.yield.checked), sort: (row) => row.yield.checked },
-      { id: "share", label: "Tỷ lệ đạt", width: 70, num: true, get: (row) => ratio(row.yield.passed, row.yield.checked), sort: (row) => (row.yield.checked ? row.yield.passed / row.yield.checked : null) },
-      { id: "usable", label: "Dùng được", width: 76, num: true, get: (row) => num(row.yield.usable), sort: (row) => row.yield.usable },
-      { id: "error", label: "Lỗi", min: 110, get: (row) => (row.error ? { text: row.error, tone: "error" } : { text: "Không có", tone: "muted" }) }, buttons,
+      { id: "next", label: "Tải tiếp", width: 90, num: true, get: (row) => (row.nextFetchAt ? { text: until(row.nextFetchAt), title: fullTime(row.nextFetchAt) } : { text: "Không hẹn", tone: "muted" }), sort: (row) => row.nextFetchAt },
+      { id: "listed", label: "Trong nguồn", title: "Số proxy có trong danh sách lần tải cuối", width: 98, num: true, get: (row) => num(row.yield.listed), sort: (row) => row.yield.listed },
+      { id: "held", label: "Đang giữ", title: "Số proxy của nguồn này còn trong danh sách của AnyDrip", width: 78, num: true, get: (row) => num(row.yield.held), sort: (row) => row.yield.held },
+      { id: "checked", wide: true, label: "Đã kiểm tra", width: 90, num: true, get: (row) => num(row.yield.checked), sort: (row) => row.yield.checked },
+      { id: "share", label: "Tỷ lệ đạt", width: 74, num: true, get: (row) => ratio(row.yield.passed, row.yield.checked), sort: (row) => (row.yield.checked ? row.yield.passed / row.yield.checked : null) },
+      { id: "usable", label: "Dùng được", width: 88, num: true, get: (row) => num(row.yield.usable), sort: (row) => row.yield.usable },
+      { id: "error", label: "Lỗi", min: 74, get: (row) => (row.error ? { text: row.error, tone: "error" } : { text: "Không có", tone: "muted" }) }, buttons,
     ],
   });
+  const pills = { on: createPill("Đang bật"), off: createPill("Đang tắt"), failed: createPill("Tải lỗi") };
+  function showPills(list) {
+    const state = (pill, value, tone) => pill.set({ text: num(value), tone: value ? tone : "" });
+    state(pills.on, list.filter((row) => row.enabled).length, "ok");
+    state(pills.off, list.filter((row) => !row.enabled).length, "");
+    state(pills.failed, list.filter((row) => row.status === "error").length, "error");
+  }
   async function read() {
-    try { table.update((await api("sources", { action: "list" })).sources); }
+    try { const { sources } = await api("sources", { action: "list" }); table.update(sources); showPills(sources); }
     catch (error) { if (!error.offline) table.update([], "Không đọc được: " + error.message); }
   }
   async function edit(source = { name: "", url: "", protocol: "http", enabled: true, trusted: false }) {
@@ -69,7 +77,10 @@ export function mount() {
     title: "Nguồn proxy",
     links: [link("Cấu hình tải nguồn", configHref("proxy"))],
     actions: [button("Tải mọi nguồn", (event) => run(event, "fetch", undefined, "Đang tải mọi nguồn.")), button("Thêm nguồn", () => edit(), { class: "primary" })],
-    root: h("div", { class: "full" }, sheet("Nguồn proxy", table.root)),
+    root: h("div", { class: "full sources-page" },
+      h("p", { class: "page-note" }, "Mỗi nguồn là một danh sách proxy tải về theo chu kỳ hoặc bằng tay. Proxy đã tải vẫn được giữ khi xóa nguồn."),
+      h("div", { class: "pills" }, pills.on.node, pills.off.node, pills.failed.node),
+      sheet("Nguồn proxy", table.root)),
     destroy: stop,
   };
 }

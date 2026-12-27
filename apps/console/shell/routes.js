@@ -11,4 +11,6 @@ export function hashFor(page, args = [], query = {}) {
 export const traceHref = (id) => (id ? hashFor("trace", [id]) : null);
 export const eventsHref = (filter) => hashFor("events", [], filter);
 export const fleetHref = (id) => hashFor("fleets", [id]);
-export const configHref = (area, query) => hashFor("config", [area], query);
+// Each stage carries its own settings tab; the global page keeps every parameter in one list.
+const stagePages = { input: "input", router: "router", output: "output", proxy: "supply", fleet: "fleets", system: "system" };
+export const configHref = (area, query) => (area && stagePages[area] ? hashFor(stagePages[area], ["config"], query) : hashFor("config", area ? [area] : [], query));

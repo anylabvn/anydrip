@@ -8,7 +8,9 @@ import { api } from "../lib/api.js";
 import { directory, findMember, memberName } from "../lib/directory.js";
 import { every } from "../lib/poll.js";
 import { createPill, createMetric } from "../lib/cards.js";
-import { configHref, fleetHref } from "../shell/routes.js";
+import { fleetHref } from "../shell/routes.js";
+import { createStage } from "../lib/stage.js";
+import { createSection } from "../lib/section.js";
 import { routerState } from "../shell/statusbar.js";
 import { errorsPane, settingsPane } from "./shared.js";
 
@@ -19,7 +21,7 @@ const ownerCell = (fleet) => (fleet ? { text: "AnyDrip", href: fleetHref(fleet) 
 // The at-a-glance row: router state and its counters of the moment.
 function createHero() {
   const statePill = createPill("9Router");
-  const active = createMetric("Đang xử lý", "#router");
+  const active = createMetric("Đang xử lý", "#router", { bar: true });
   const sent = createMetric("Đã gửi sang", "#router");
   const ok = createMetric("Thành công", "#router");
   const errors = createMetric("Lỗi", "#router");
@@ -33,6 +35,7 @@ function createHero() {
     update(router) {
       statePill.set(routerState(router));
       active.set(num(router.active) + (router.limit != null ? " / " + router.limit : ""), "", "ok");
+      active.setBar(router.active || 0, router.limit || 1, "đang xử lý " + num(router.active) + " / " + num(router.limit));
       sent.set(num(router.totals?.attempts), "", "ok");
       ok.set(num(router.totals?.ok), ratio(router.totals?.ok, router.totals?.attempts), "ok");
       const failed = router.totals?.failed || 0;
@@ -43,7 +46,7 @@ function createHero() {
   };
 }
 
-export function mount() {
+export function mount({ route, setTitle }) {
   const hero = createHero();
   const latency = createFacts(latencyRows((router) => router.latency, ms), "Thời gian trả lời");
   const errors = errorsPane("Lỗi", { area: "request", level: "error" });
@@ -84,14 +87,26 @@ export function mount() {
     }),
   ]);
   const stop = every(CATALOG_MS, readCatalog);
-  return {
-    title: "9Router",
-    links: [link("Cấu hình 9Router", configHref("router")), link("Bật, tắt, cập nhật", "#system")],
-    root: h("div", { class: "hop-page" },
+  let view;
+  const stage = createStage({
+    page: "router", title: "9Router", area: "router",
+    onTitle: (title) => { view.title = title; setTitle(title); },
+    monitor: h("div", { class: "hop-page" },
       hero.root,
-      h("div", { class: "columns two" }, pane("Thời gian trả lời", {}, latency.root), errors.root),
+      h("p", { class: "page-note" }, "9Router nhận yêu cầu từ relay đầu vào và chuyển tới provider. Số liệu tính từ lúc khởi động; biểu đồ theo thời gian ở mục Biểu đồ."),
+      createSection("Thời gian trả lời", {}, latency.root).root,
       h("div", { class: "split" }, h("div", { class: "stack" }, pane("Kết nối tới provider", {}, lists.providers.root)),
-        h("div", { class: "side" }, pane("Đang tạm ngừng gửi", {}, circuits.root), settings.root))),
+        h("div", { class: "side" }, errors.root, pane("Đang tạm ngừng gửi", {}, circuits.root), settings.root))),
+  });
+  view = {
+    title: "9Router",
+    links: [link("Bật, tắt, cập nhật", "#system")],
+    root: stage.root,
+    route(next) {
+      stage.show(next.args[0] === "config" ? "config" : "monitor", next);
+      view.title = stage.title();
+      return true;
+    },
     update({ snapshot }) {
       const router = snapshot?.router;
       if (!router) return;
@@ -101,6 +116,8 @@ export function mount() {
       readAt = snapshot.at;
       circuits.update(router.circuits);
     },
-    destroy() { stop(); settings.destroy(); },
+    destroy() { stop(); settings.destroy(); stage.destroy(); },
   };
+  view.route(route);
+  return view;
 }

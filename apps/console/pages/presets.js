@@ -45,8 +45,8 @@ export function mount() {
     key: (item) => item.name, label: "Bộ giá trị đã lưu", empty: "Chưa lưu bộ giá trị nào.", sort: { id: "name", dir: "asc" },
     columns: [
       { id: "name", label: "Tên", min: 180, get: (item) => item.name, sort: (item) => item.name },
-      { id: "count", label: "Khác mặc định", width: 104, num: true, get: (item) => num(Object.keys(item.values).length) },
-      { id: "diff", label: "Khác đang dùng", width: 112, num: true, get: (item) => (draft.ready ? num(inspect(whole(item.values)).changes.length) : null) }, row,
+      { id: "count", label: "Khác mặc định", width: 110, num: true, get: (item) => num(Object.keys(item.values).length) },
+      { id: "diff", label: "Khác đang dùng", width: 118, num: true, get: (item) => (draft.ready ? num(inspect(whole(item.values)).changes.length) : null) }, row,
     ],
   });
   const area = h("textarea", { class: "mono json", rows: 14, spellcheck: "false", placeholder: "Dán JSON vào đây, hoặc lấy giá trị đang dùng để chỉnh sửa.", "aria-label": "Nội dung JSON" });
@@ -99,7 +99,9 @@ export function mount() {
   return {
     title: "Bộ giá trị và JSON",
     actions: [button("Lưu giá trị đang dùng", save, { class: "primary" })],
-    root: h("div", { class: "full presets" }, pane("Bộ giá trị đã lưu", {}, table.root),
+    root: h("div", { class: "full presets" },
+      h("p", { class: "page-note" }, "Bộ giá trị là các thông số đã lưu để dùng lại; ô JSON để chép ra hoặc dán vào nhiều thông số cùng lúc rồi so sánh với giá trị đang dùng."),
+      pane("Bộ giá trị đã lưu", {}, table.root),
       pane("JSON", { tools: [button("Lấy mọi giá trị", out(false)), button("Lấy giá trị khác mặc định", out(true)), button("Mở tệp", () => file.click()), button("Tải về tệp", () => download("anydrip-config.json", area.value || JSON.stringify(values(false), null, 2))), compare], className: "grow" }, problem, area, file)),
     destroy: stop,
   };

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi" data-theme="dark">
+<html lang="vi" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -13,13 +13,38 @@
   </head>
   <body>
     <a class="skip" href="#main" id="skip">Tới nội dung chính</a>
+    <header id="topbar">
+      <div class="conn">
+        <i class="led" id="conn-led" aria-hidden="true"></i>
+        <select id="conn-select" aria-label="Kết nối"></select>
+        <button type="button" class="icon-button" id="refresh" title="Đọc lại số liệu" aria-label="Đọc lại số liệu">↻</button>
+      </div>
+      <div class="tool-actions">
+        <button type="button" class="tool-action" id="pause-input">Tạm dừng nhận</button>
+        <button type="button" class="tool-action danger-text" id="quick-stop">Dừng nhanh</button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button type="button" class="tool-action" id="save-flash">Ghi cấu hình</button>
+        <div class="menu-wrap">
+          <button type="button" class="tool-action" id="config-menu" aria-haspopup="menu" aria-expanded="false">Cấu hình ▾</button>
+          <div class="menu" id="config-menu-list" role="menu" hidden></div>
+        </div>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <div class="menu-wrap">
+          <button type="button" class="tool-action" id="theme-menu" aria-haspopup="menu" aria-expanded="false">Giao diện ▾</button>
+          <div class="menu" id="theme-menu-list" role="menu" hidden></div>
+        </div>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <a class="tool-action optional" href="#charts" title="Biểu đồ và số liệu trực tiếp">Biểu đồ</a>
+        <div class="layout-toggles" role="group" aria-label="Bố cục thẻ số"></div>
+      </div>
+      <a class="brand" href="#overview" title="AnyDrip">
+        <img src="/anylab-logo.png" alt="" />
+        <span class="brand-text"><b>AnyDrip</b><small>Relay console</small></span>
+      </a>
+    </header>
     <nav id="tree" aria-label="Các trang"></nav>
     <main id="main" tabindex="-1">
-      <header id="head">
-        <h1></h1>
-        <div id="head-links"></div>
-        <div id="head-actions"></div>
-      </header>
       <div id="banner" role="alert" hidden></div>
       <div id="view"></div>
     </main>

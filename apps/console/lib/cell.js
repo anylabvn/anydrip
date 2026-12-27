@@ -14,7 +14,7 @@ export function patchCell(target, cell) {
   const empty = spec.text == null || spec.text === "";
   const text = empty ? NONE : String(spec.text);
   const title = spec.title ?? (empty ? "Chưa có số liệu" : text);
-  const signature = [text, spec.tone, title, spec.href, spec.mono].join("\u0001");
+  const signature = [text, spec.tone, title, spec.href, spec.mono, spec.badge].join("\u0001");
   if (target.cellSignature === signature) return;
   target.cellSignature = signature;
   const tag = spec.href ? "A" : "SPAN";
@@ -24,7 +24,7 @@ export function patchCell(target, cell) {
     target.replaceChildren(inner);
   }
   inner.textContent = text;
-  inner.className = [empty ? "nil" : "", spec.tone ? "tone-" + spec.tone : "", spec.mono ? "mono" : ""]
+  inner.className = [empty ? "nil" : "", spec.tone ? "tone-" + spec.tone : "", spec.badge ? "badge" : "", spec.mono ? "mono" : ""]
     .filter(Boolean).join(" ");
   if (spec.href) inner.setAttribute("href", spec.href);
   target.title = title;

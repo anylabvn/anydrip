@@ -8,6 +8,7 @@ import { api } from "../lib/api.js";
 import { every } from "../lib/poll.js";
 import { attempt, confirmAction, openDialog, toast } from "../lib/dialog.js";
 import { store } from "../lib/store.js";
+import { createPill } from "../lib/cards.js";
 import { configHref, fleetHref } from "../shell/routes.js";
 
 const when = (at) => (at ? { text: ago(at), title: fullTime(at) } : { text: "Chưa lần nào", tone: "muted" });
@@ -34,19 +35,20 @@ export function mount({ route }) {
     key: (row) => row.id, label: "Danh sách proxy", sort: { id: sort.key, dir: sort.dir },
     onSort: (order) => { sort = { key: order.id, dir: order.dir }; offset = 0; read(); },
     columns: [pick,
-      { id: "address", sortKey: "url", label: "Địa chỉ", width: 170, get: (row) => proxyCell(row.url) },
-      { id: "protocol", sortKey: "protocol", label: "Loại", width: 64, get: (row) => row.protocol?.toUpperCase() },
-      { id: "state", sortKey: "state", label: "Trạng thái", width: 124, get: (row) => (row.checking ? { text: "Đang kiểm tra", tone: "info" } : badge("proxy", row.state)) },
-      { id: "ms", sortKey: "ms", label: "Độ trễ", width: 62, num: true, get: (row) => ms(row.ms) },
-      { id: "quality", sortKey: "quality", label: "Tỷ lệ đạt", width: 76, num: true, get: (row) => ratio(row.quality, 1) },
-      { id: "verified", sortKey: "verifiedAt", label: "Đạt lúc", width: 90, num: true, get: (row) => when(row.verifiedAt) },
-      { id: "checked", sortKey: "checkedAt", label: "Kiểm tra lúc", width: 96, num: true, get: (row) => when(row.checkedAt) },
+      { id: "address", sortKey: "url", label: "Địa chỉ", width: 150, get: (row) => proxyCell(row.url) },
+      { id: "protocol", sortKey: "protocol", label: "Loại", width: 74, get: (row) => row.protocol?.toUpperCase() },
+      { id: "state", sortKey: "state", label: "Trạng thái", width: 116, get: (row) => (row.checking ? { text: "Đang kiểm tra", tone: "info" } : badge("proxy", row.state)) },
+      { id: "ms", sortKey: "ms", label: "Độ trễ", width: 68, num: true, get: (row) => ms(row.ms) },
+      { id: "quality", sortKey: "quality", label: "Tỷ lệ đạt", width: 74, num: true, get: (row) => ratio(row.quality, 1) },
+      { id: "verified", sortKey: "verifiedAt", label: "Đạt lúc", width: 94, num: true, get: (row) => when(row.verifiedAt) },
+      { id: "checked", sortKey: "checkedAt", label: "Kiểm tra lúc", width: 94, num: true, get: (row) => when(row.checkedAt) },
       { id: "failures", sortKey: "failures", label: "Trượt liền", width: 80, num: true, get: (row) => num(row.failures) },
-      { id: "member", label: "Đang dùng bởi", width: 98, get: member },
-      { id: "source", label: "Nguồn", width: 100, get: (row) => row.sources.map((name) => (name === "manual" ? "Nhập tay" : name)).join(", ") },
-      { id: "reason", label: "Lý do", min: 136, get: (row) => ({ text: row.reason, title: [row.reason, row.error && errorText(row.error)].filter(Boolean).join(" ") }) },
+      { id: "member", label: "Đang dùng bởi", width: 110, get: member },
+      { id: "source", label: "Nguồn", width: 94, get: (row) => row.sources.map((name) => (name === "manual" ? "Nhập tay" : name)).join(", ") },
+      { id: "reason", label: "Lý do", min: 100, get: (row) => ({ text: row.reason, title: [row.reason, row.error && errorText(row.error)].filter(Boolean).join(" ") }) },
     ],
   });
+  const pills = { usable: createPill("Dùng được"), checking: createPill("Đang kiểm tra"), waiting: createPill("Chờ cho phép"), failed: createPill("Chưa đạt") };
   const range = h("span", { class: "note" });
   const previous = button("Trước", () => { offset = Math.max(0, offset - PAGE); read(true); });
   const next = button("Sau", () => { offset += PAGE; read(true); });
@@ -123,15 +125,26 @@ export function mount({ route }) {
     const supply = store.snapshot?.supply;
     fill(protocol, "protocol", Object.keys(supply?.byProtocol || {}).map((value) => ({ value, label: value.toUpperCase() })));
     fill(source, "source", Object.keys(supply?.bySource || {}).map((name) => ({ value: name, label: name === "manual" ? "Nhập tay" : name })));
+    if (!supply) return;
+    const by = supply.byState || {}, state = (pill, value, tone) => pill.set({ text: num(value), tone: value ? tone : "" });
+    state(pills.usable, supply.usable, "ok");
+    state(pills.checking, supply.checking, "info");
+    state(pills.waiting, by.unadmitted || 0, "warn");
+    state(pills.failed, (by.failed || 0) + (by.quarantine || 0), "error");
   }
   follow(route);
+  fillChoices();
   showPicked();
   const stop = every(READ_MS, () => read());
   return {
     title: "Danh sách proxy",
     links: [link("Cấu hình kiểm tra", configHref("proxy"))],
     actions: [button("Thêm proxy", add, { class: "primary" })],
-    root: h("div", { class: "full inventory" }, h("div", { class: "toolbar" }, search, state, protocol, source, h("span", { class: "spacer" }), chosen, all, bulk, range, previous, next), sheet("Proxy", table.root)),
+    root: h("div", { class: "full inventory" },
+      h("p", { class: "page-note" }, "Proxy AnyDrip biết tới. Dùng được nghĩa là đã qua kiểm tra và sẵn sàng cấp cho nhóm; chọn dòng để kiểm tra, cho phép, chặn hoặc xóa."),
+      h("div", { class: "pills" }, pills.usable.node, pills.checking.node, pills.waiting.node, pills.failed.node),
+      h("div", { class: "toolbar" }, search, state, protocol, source, h("span", { class: "spacer" }), chosen, all, bulk, range, previous, next),
+      sheet("Proxy", table.root)),
     update: fillChoices,
     route(next) { follow(next); read(true); return true; },
     destroy() { stop(); clearTimeout(timer); },

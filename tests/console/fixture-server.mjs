@@ -143,11 +143,11 @@ const operations = {
     return { sources: data.sources };
   },
   router({ action }) {
-    const nodes = data.fleets.flatMap((fleet) => fleet.members.map((member) => ({ id: "node-" + member.id, name: "AnyDrip:" + member.id, type: fleet.upstream.kind, prefix: "ad-" + member.id })));
-    const connections = data.fleets.flatMap((fleet) => fleet.members.filter((member) => member.connectionId).map((member) => ({ id: member.connectionId, name: "AnyDrip:" + member.id, provider: "node-" + member.id, isActive: true, testStatus: "active" })));
+    // Like the backend: one provider per fleet, node and connection both named after the fleet.
+    const nodes = data.fleets.map((fleet) => ({ id: "node-" + fleet.id, name: fleet.name, type: fleet.upstream.kind, prefix: fleet.name }));
+    const connections = data.fleets.filter((fleet) => fleet.members.some((member) => member.connectionId)).map((fleet) => ({ id: "conn-" + fleet.id, name: fleet.name, provider: "node-" + fleet.id, isActive: fleet.enabled, testStatus: "active" }));
     connections.push({ id: "own-1", name: "ca-nhan", provider: "openrouter", isActive: false });
-    const combos = data.fleets.map((fleet) => ({ id: "combo-" + fleet.id, name: fleet.combo.name, models: fleet.members.map((member) => `ad-${member.id}/${fleet.upstream.models[0]}`) }));
-    return { status: { version: "0.6.5", reachable: true, authenticated: true, routing: { comboStrategy: "fallback", comboStrategies: Object.fromEntries(data.fleets.map((fleet) => [fleet.combo.name, { fallbackStrategy: fleet.combo.strategy }])) } }, models: { models: ["m1", "m2", "m3-large"].map((id) => ({ id })) }, providers: { nodes, connections }, combos: { combos } }[action];
+    return { status: { version: "0.6.5", reachable: true, authenticated: true, routing: { comboStrategy: "fallback", comboStrategies: {} } }, models: { models: ["big-pickle", "deepseek-v4.1-flash-free", "mimo-v2.6-flash-free", "jev-1.13-free"].map((id) => ({ id })) }, providers: { nodes, connections }, combos: { combos: [] } }[action];
   },
   events({ filter = {}, before, limit = 100 }) {
     const rows = data.events().filter((row) => (!before || row.id < before) && ["level", "area", "trace", "fleet", "provider", "proxy"].every((key) => !filter[key] || row[key] === filter[key]) && (!filter.text || JSON.stringify(row).toLowerCase().includes(filter.text.toLowerCase())));

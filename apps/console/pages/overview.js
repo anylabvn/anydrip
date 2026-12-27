@@ -1,34 +1,107 @@
-import { h, button } from "../lib/dom.js";
-import { createTable } from "../lib/table.js";
+import { h, button, setText } from "../lib/dom.js";
 import { createFacts } from "../lib/facts.js";
-import { retryCell } from "../lib/cell.js";
-import { pane, link } from "../lib/pane.js";
-import { ago, fullTime, ms, num, ofLimit, ratio, rate, span } from "../lib/format.js";
-import { badge, label, topError } from "../lib/labels.js";
-import { toast } from "../lib/dialog.js";
 import { createPill, createMetric } from "../lib/cards.js";
+import { createSection } from "../lib/section.js";
+import { createPoolMap, poolStats } from "../lib/pool.js";
+import { ms, num, rate, span } from "../lib/format.js";
+import { badge } from "../lib/labels.js";
+import { toast } from "../lib/dialog.js";
+import { directory, onDirectory } from "../lib/directory.js";
 import { routerState } from "../shell/statusbar.js";
 import { fleetHref } from "../shell/routes.js";
-import { chartGroup } from "./shared.js";
 
 const areaPage = { router: "#router", supply: "#supply", fleet: "#fleets", system: "#system" };
 
-// One row per hop. Counters stay separate because one request may cause several sends further on.
-function hops({ input, router, output }) {
-  const { http, tunnel } = output || {};
-  return [
-    input && { id: "input", name: "Relay đầu vào", href: "#input", state: inputState(input), active: input.active, limit: input.limits?.active, queued: input.queued, speed: rate(input.rate?.rps), total: input.totals?.received, failed: input.totals?.failed, latency: input.latency, errors: input.errors },
-    router && { id: "router", name: "9Router", href: "#router", state: routerState(router), active: router.active, limit: router.limit, speed: rate(router.rate?.rps), total: router.totals?.attempts, failed: router.totals?.failed, latency: router.latency, errors: router.errors },
-    http && { id: "http", name: "Relay đầu ra: HTTP", href: "#output", state: null, active: http.active, limit: http.limit, speed: rate(http.rate?.rps), total: http.totals?.attempts, failed: http.totals?.failed, latency: http.latency, errors: http.errors },
-    tunnel && { id: "tunnel", name: "Relay đầu ra: mở kết nối", href: "#output", state: null, active: tunnel.active, limit: tunnel.limit, total: tunnel.totals?.requests, failed: tunnel.totals?.failed, latency: tunnel.setup, errors: tunnel.errors },
-  ].filter(Boolean);
-}
 export function inputState(input) {
   if (input.draining) return { text: "Đang chờ dừng", tone: "warn" };
   if (input.paused) return { text: "Tạm dừng nhận", tone: "warn" };
   return { text: "Đang nhận", tone: "ok" };
 }
-const none = { text: "\u00a0", title: "Không áp dụng" };
+
+// One row per hop: the state first, then the few numbers that tell how that hop is doing.
+function hops({ input, router, output }) {
+  const { http, tunnel } = output || {};
+  return [
+    input && { id: "input", name: "Relay đầu vào", href: "#input", state: inputState(input), active: input.active, limit: input.limits?.active, queued: input.queued, speed: rate(input.rate?.rps), total: input.totals?.received, failed: input.totals?.failed, latency: input.latency },
+    router && { id: "router", name: "9Router", href: "#router", state: routerState(router), active: router.active, limit: router.limit, speed: rate(router.rate?.rps), total: router.totals?.attempts, failed: router.totals?.failed, latency: router.latency },
+    http && { id: "http", name: "Relay đầu ra: HTTP", href: "#output", state: null, active: http.active, limit: http.limit, speed: rate(http.rate?.rps), total: http.totals?.attempts, failed: http.totals?.failed, latency: http.latency },
+    tunnel && { id: "tunnel", name: "Relay đầu ra: mở kết nối", href: "#output", state: null, active: tunnel.active, limit: tunnel.limit, total: tunnel.totals?.requests, failed: tunnel.totals?.failed, latency: tunnel.setup },
+  ].filter(Boolean);
+}
+
+function hopParts(hop) {
+  const parts = [];
+  if (hop.id === "input") parts.push(num(hop.active) + " / " + num(hop.limit) + " đang chạy", num(hop.queued) + " đang chờ");
+  else parts.push(num(hop.active) + (hop.limit != null ? " / " + num(hop.limit) : "") + " đang chạy");
+  if (hop.speed) parts.push(hop.speed + "/giây");
+  parts.push(num(hop.total) + " lượt");
+  parts.push(hop.failed ? num(hop.failed) + " lỗi" : "0 lỗi");
+  if (hop.latency?.p95Ms != null) parts.push("p95 " + ms(hop.latency.p95Ms));
+  return parts;
+}
+
+function createHopRows() {
+  const root = h("div", { class: "rows" });
+  return {
+    root,
+    update(snapshot) {
+      root.replaceChildren(...hops(snapshot).map((hop) => h("div", { class: "row" },
+        h("div", { class: "row-label" }, h("a", { href: hop.href }, hop.name)),
+        h("div", { class: "row-value" },
+          hop.state ? h("span", { class: "badge tone-" + (hop.state.tone || "muted") }, hop.state.text) : null,
+          h("span", null, hopParts(hop).join(" · "))))));
+    },
+  };
+}
+
+function createFleetList() {
+  const root = h("div", { class: "rows" });
+  let signature = "";
+  return {
+    root,
+    update(fleets) {
+      const list = fleets || [];
+      const next = JSON.stringify(list.map((fleet) => [fleet.id, fleet.name, fleet.phase, fleet.ready, fleet.desired, fleet.provider?.name, fleet.upstream?.models?.length, fleet.reason?.message]));
+      if (next === signature) return;
+      signature = next;
+      if (!list.length) {
+        root.replaceChildren(h("div", { class: "row" }, h("div", { class: "row-label" }, "Chưa có nhóm"), h("div", { class: "row-value muted" }, "Tạo nhóm để bắt đầu.")));
+        return;
+      }
+      root.replaceChildren(...list.map((fleet) => {
+        const state = badge("phase", fleet.phase);
+        return h("div", { class: "row" },
+        h("div", { class: "row-label" }, h("a", { href: fleetHref(fleet.id) }, fleet.name)),
+        h("div", { class: "row-value" },
+          state ? h("span", { class: "badge tone-" + (state.tone || "muted") }, state.text) : null,
+          h("span", null, fleet.ready + " / " + fleet.desired + " sẵn sàng"),
+          fleet.upstream?.models ? h("span", { class: "sep" }, "·") : null,
+          fleet.upstream?.models ? h("span", { class: "muted" }, fleet.upstream.models.length + " mô hình") : null,
+          fleet.reason?.message ? h("span", { class: "muted", title: [fleet.reason.message, fleet.reason.action].filter(Boolean).join(" ") }, "· " + fleet.reason.message) : null));
+      }));
+    },
+  };
+}
+
+function createProblems() {
+  const root = h("div", { class: "problem-list" });
+  let signature = "";
+  return {
+    root,
+    update(problems) {
+      const list = problems || [];
+      const next = JSON.stringify(list.map((item) => [item.severity, item.area, item.message, item.action]));
+      if (next === signature) return;
+      signature = next;
+      root.replaceChildren(...(list.length
+        ? list.map((item) => h("div", { class: "problem-row" },
+          badge("severity", item.severity),
+          h("a", { href: areaPage[item.area] || "#events", title: item.message }, item.message),
+          item.action ? h("small", null, item.action) : null))
+        : [h("div", { class: "problem-row muted" }, "Không có vấn đề nào.")]));
+    },
+  };
+}
 
 // The top row of the page: what is up, and the numbers an operator glances at first.
 function createHero() {
@@ -36,16 +109,17 @@ function createHero() {
   const routerPill = createPill("9Router");
   const fleetPill = createPill("Nhóm provider");
   const proxyPill = createPill("Proxy");
-  const ready = createMetric("Provider sẵn sàng", "#fleets");
-  const usable = createMetric("Proxy dùng được", "#supply", { spark: "usable" });
-  const into = createMetric("Vào mỗi giây", "#input", { spark: "inRps" });
+  const poolPill = createPill("Pool");
+  const pool = createMetric("Cỡ pool", "#fleets", { unit: "provider", bar: true });
+  const into = createMetric("Vào mỗi giây", "#input", { spark: "inRps", bar: true });
   const out = createMetric("Ra mỗi giây", "#output", { spark: "outRps" });
   const errors = createMetric("Yêu cầu lỗi", "#events?level=error", { spark: "errors", bars: true });
   const latency = createMetric("Độ trễ p95", "#requests", { spark: "p95Ms" });
-  const cards = [ready, usable, into, out, errors, latency];
+  const usable = createMetric("Proxy dùng được", "#supply", { spark: "usable", bar: true });
+  const cards = [pool, into, out, errors, latency, usable];
   return {
     root: h("div", { class: "hero" },
-      h("div", { class: "pills" }, relayPill.node, routerPill.node, fleetPill.node, proxyPill.node),
+      h("div", { class: "pills" }, relayPill.node, routerPill.node, fleetPill.node, proxyPill.node, poolPill.node),
       h("div", { class: "cards" }, cards.map((card) => card.node))),
     update({ input, router, fleets, supply, series }) {
       relayPill.set(input ? inputState(input) : null);
@@ -58,13 +132,14 @@ function createHero() {
         : { text: "chưa có nhóm", tone: "warn" });
       proxyPill.set(!supply ? null
         : { text: num(supply.usable) + " / cần " + num(supply.demand), tone: supply.deficit > 0 ? "warn" : "ok" });
-      const readySum = (fleets || []).reduce((sum, fleet) => sum + fleet.ready, 0);
-      const desiredSum = (fleets || []).reduce((sum, fleet) => sum + fleet.desired, 0);
-      ready.set(desiredSum ? readySum + " / " + desiredSum : "—", active.length ? readyFleets + " / " + active.length + " nhóm đủ" : "", blocked ? "error" : readySum < desiredSum ? "warn" : "ok");
-      usable.set(num(supply?.usable), supply ? "cần " + num(supply.demand) + (supply.deficit > 0 ? ", thiếu " + num(supply.deficit) : "") : "", supply?.deficit > 0 ? "warn" : "ok");
-      usable.sparkline(series);
+      const stats = poolStats(fleets);
+      poolPill.set(stats.desired ? { text: stats.ready + " / " + stats.desired, tone: stats.ready < stats.desired ? "warn" : "ok" } : null);
+      pool.set(stats.desired ? stats.ready + " / " + stats.desired : "—", stats.fleets ? stats.fleets + " nhóm · " + stats.enabled + " đang chạy" : "chưa có nhóm", blocked ? "error" : stats.ready < stats.desired ? "warn" : "ok");
+      pool.setBar(stats.ready, stats.desired || 1, "sẵn sàng " + stats.ready + " / " + stats.desired + " provider", stats.ready < stats.desired ? "warn" : "ok");
       const last = series?.points?.at(-1) || {};
+      const limits = input?.limits || {};
       into.set(rate(last.inRps) || "—", series ? "trung bình " + rate(points(series, "inRps")) + "/giây" : "", "ok");
+      into.setBar(last.inRps || 0, limits.maxPerSecond ?? 0, limits.maxPerSecond ? "giới hạn " + num(limits.maxPerSecond) + " yêu cầu/giây" : "không giới hạn");
       into.sparkline(series);
       out.set(rate(last.outRps) || "—", series ? "trung bình " + rate(points(series, "outRps")) + "/giây" : "", "ok");
       out.sparkline(series);
@@ -73,6 +148,9 @@ function createHero() {
       errors.sparkline(series);
       latency.set(ms(last.p95Ms) || "—", "", "ok");
       latency.sparkline(series);
+      usable.set(num(supply?.usable), supply ? "cần " + num(supply.demand) + (supply.deficit > 0 ? ", thiếu " + num(supply.deficit) : "") : "", supply?.deficit > 0 ? "warn" : "ok");
+      usable.setBar(supply?.usable || 0, supply?.demand || 0, supply ? "dùng được " + num(supply.usable) + " / cần " + num(supply.demand) : "", supply?.deficit > 0 ? "warn" : "ok");
+      usable.sparkline(series);
     },
   };
 }
@@ -82,75 +160,48 @@ function points(series, key) {
 }
 
 export function mount() {
-  const path = createTable({
-    key: (row) => row.id, label: "Đường đi của yêu cầu",
-    columns: [
-      { id: "name", label: "Chặng", width: 172, get: (row) => ({ text: row.name, href: row.href }) },
-      { id: "state", label: "Trạng thái", width: 128, get: (row) => row.state || none },
-      { id: "active", label: "Đang chạy", width: 90, num: true, get: (row) => ofLimit(row.active, row.limit) },
-      { id: "queued", label: "Đang chờ", width: 74, num: true, get: (row) => (row.id === "input" ? num(row.queued) : none) },
-      { id: "speed", label: "Mỗi giây", width: 70, num: true, get: (row) => (row.id === "tunnel" ? none : row.speed) },
-      { id: "total", label: "Số lượt", width: 80, num: true, get: (row) => num(row.total) },
-      { id: "failed", label: "Lỗi", width: 64, num: true, get: (row) => ({ text: num(row.failed), tone: row.failed ? "error" : null }) },
-      { id: "share", label: "Tỷ lệ lỗi", width: 72, num: true, get: (row) => ratio(row.failed, row.total) },
-      { id: "p50", label: "p50", width: 72, num: true, get: (row) => ms(row.latency?.p50Ms) },
-      { id: "p95", label: "p95", width: 72, num: true, get: (row) => ms(row.latency?.p95Ms) },
-      { id: "p99", label: "p99", width: 72, num: true, get: (row) => ms(row.latency?.p99Ms) },
-      { id: "error", label: "Lỗi nhiều nhất", min: 184, get: (row) => topError(row.errors) },
-    ],
-  });
-  const problems = createTable({
-    key: (row) => [row.area, row.fleet, row.message].join("|"), label: "Vấn đề", empty: "Không có vấn đề nào.",
-    columns: [
-      { id: "severity", label: "Mức", width: 78, get: (row) => badge("severity", row.severity) },
-      { id: "area", label: "Nơi", width: 130, get: (row) => ({ text: label("area", row.area), href: row.fleet ? fleetHref(row.fleet) : areaPage[row.area] }) },
-      { id: "message", label: "Vấn đề", min: 260, wrap: true, get: (row) => row.message },
-      { id: "action", label: "Cần làm", min: 260, wrap: true, get: (row) => row.action || { text: "Tự xử lý, không cần làm gì", tone: "muted" } },
-      { id: "since", label: "Từ", width: 96, num: true, get: (row) => ({ text: ago(row.since), title: fullTime(row.since) }) },
-    ],
-  });
-  const fleets = createTable({
-    key: (row) => row.id, label: "Nhóm provider", empty: "Chưa có nhóm nào. Tạo nhóm để bắt đầu.", onOpen: (row) => (location.hash = fleetHref(row.id)),
-    columns: [
-      { id: "name", label: "Nhóm", min: 82, get: (row) => ({ text: row.name, href: fleetHref(row.id) }) },
-      { id: "ready", label: "Sẵn sàng", width: 72, num: true, get: (row) => row.ready + " / " + row.desired },
-      { id: "phase", label: "Trạng thái", width: 112, get: (row) => ({ ...badge("phase", row.phase), title: [row.reason?.message, row.reason?.action].filter(Boolean).join(" ") || undefined }) },
-      { id: "next", label: "Thử lại", width: 96, num: true, get: (row) => retryCell(row.nextAttemptAt) },
-    ],
-  });
+  const hero = createHero();
+  const fault = h("div", { class: "fault-banner", role: "alert", hidden: true }, h("b", null, "Sự cố"), h("span"), h("a", { href: "#events?level=error" }, "Xem và xử lý"));
+  const hopRows = createHopRows();
+  const fleetList = createFleetList();
+  const problems = createProblems();
   const supply = createFacts([
     ["Dùng được", ({ supply }) => num(supply?.usable), ({ supply }) => supply && "cần " + num(supply.demand) + (supply.deficit > 0 ? ", thiếu " + num(supply.deficit) : "")],
     ["Đang kiểm tra", ({ supply }) => num(supply?.checking), ({ supply }) => supply && "trong " + num(supply.total) + " proxy đã biết"],
     ["Bộ nhớ AnyDrip", ({ process }) => num(process?.ramMiB), () => "MiB"],
     ["CPU AnyDrip", ({ process }) => num(process?.cpu, 1), () => "%"],
   ], "Proxy và tài nguyên");
-  const charts = chartGroup(["rates", "load", "errors", "p95", "usable"], "overview-charts");
-  const hero = createHero();
-  const problemPane = pane("Vấn đề", { links: [link("Mọi sự kiện", "#events")] }, problems.root);
-  problemPane.classList.add("problems");
+  const poolMap = createPoolMap();
   const address = h("code");
   const copy = button("Chép", () => navigator.clipboard.writeText(address.textContent).then(() => toast("Đã chép địa chỉ."), () => toast("Trình duyệt không cho chép.", "error")));
   const addressBox = h("span", { class: "address", hidden: true }, "Địa chỉ cho ứng dụng ", address, copy);
+  const stopDirectory = onDirectory(() => { poolMap.update(directory.fleets); if (directory.fleets?.length) fleetList.update(directory.fleets); });
+  const link = (text, href) => h("a", { href }, text);
   return {
     title: "Tổng quan",
     links: [addressBox],
     root: h("div", { class: "overview" },
-      hero.root, problemPane, pane("Đường đi của yêu cầu", { links: [link("Xem từng yêu cầu", "#requests")] }, path.root),
-      h("div", { class: "split" }, charts.root, h("div", { class: "side" },
-        pane("Nhóm provider", { links: [link("Tạo nhóm", "#fleets/new")] }, fleets.root),
-        pane("Proxy và tài nguyên", { links: [link("Chi tiết", "#supply")], className: "fit" }, supply.root)))),
+      hero.root,
+      fault,
+      createSection("Đường đi của yêu cầu", { links: [link("Xem từng yêu cầu", "#requests")] }, hopRows.root).root,
+      createSection("Nhóm provider", { links: [link("Phương án tối ưu", "#optimize"), link("Tạo nhóm", "#fleets/new")] }, fleetList.root).root,
+      createSection("Pool provider", { links: [link("Phương án tối ưu", "#optimize")] }, poolMap.root).root,
+      createSection("Vấn đề", { links: [link("Mọi sự kiện", "#events")] }, problems.root).root,
+      createSection("Proxy và tài nguyên", { open: false, links: [link("Chi tiết", "#supply")] }, supply.root).root),
     update({ snapshot }) {
       if (!snapshot) return;
       addressBox.hidden = !snapshot.input?.baseUrl;
       address.textContent = snapshot.input?.baseUrl || "";
       hero.update(snapshot);
-      path.update(hops(snapshot));
+      hopRows.update(snapshot);
+      fleetList.update(directory.fleets?.length ? directory.fleets : snapshot.fleets);
       problems.update(snapshot.problems);
-      problemPane.classList.toggle("quiet", !snapshot.problems?.length);
-      fleets.update(snapshot.fleets);
+      const list = snapshot.problems || [];
+      fault.hidden = !list.length;
+      if (list.length) setText(fault.children[1], list[0].message + (list.length > 1 ? " (+" + (list.length - 1) + " vấn đề khác)" : ""));
       supply.update(snapshot);
-      charts.update(snapshot.series);
+      poolMap.update(directory.fleets);
     },
-    destroy: charts.destroy,
+    destroy() { stopDirectory(); },
   };
 }

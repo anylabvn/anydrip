@@ -7,6 +7,10 @@ import { options, protocols } from "../lib/labels.js";
 import { draft } from "../config/draft.js";
 import { checkValue, describe, rangeText, same } from "../config/validate.js";
 import { fleetHref } from "../shell/routes.js";
+import { loadFacts, poolFloor } from "../lib/pool.js";
+import { store } from "../lib/store.js";
+import { num } from "../lib/format.js";
+import { withSpin } from "../lib/spin.js";
 
 // Settings of this group can be overridden per fleet; the override drops the area prefix.
 const OVERRIDE_GROUP = "fleet.recovery";
@@ -56,9 +60,14 @@ export function createFleetForm(fleet, onSaved) {
   const protocolRow = h("div", { class: "field" }, h("span", { class: "label" }, "Loại proxy"),
     h("div", { class: "field-input" }, h("div", { class: "checks" }, boxes.map((item) => item.node)), h("small", null, "Không chọn loại nào: theo cấu hình proxy chung.")));
 
+  const countField = add("count", "Số provider trong pool", text({ inputmode: "numeric", class: "num short" }), "Nhóm hiện một provider duy nhất trong 9Router; số này là pool phục vụ nó.", integer);
+  const countInput = countField.querySelector("input");
+  countField.querySelector(".field-input").prepend(withSpin(countInput, { min: 1, max: 50, step: 1 }));
+  const suggestNote = h("small", { class: "pool-hint" });
+  const suggestButton = button("Dùng", () => { countInput.value = suggestButton.dataset.value; countInput.dispatchEvent(new Event("input")); }, { type: "button", class: "link-button" });
+  countField.querySelector(".field-input").append(h("div", { class: "pool-hint-row" }, suggestNote, suggestButton));
   const main = h("fieldset", null, h("legend", null, "Mục tiêu", h("small", null, "Tên nhóm và quy mô pool phục vụ")),
-    add("name", "Tên nhóm", text()),
-    add("count", "Số provider trong pool", text({ inputmode: "numeric", class: "num short" }), "Nhóm hiện một provider duy nhất trong 9Router; số này là pool phục vụ nó.", integer));
+    add("name", "Tên nhóm", text()), countField);
   const upstream = h("fieldset", null, h("legend", null, "Dịch vụ AI", h("small", null, "Provider mà nhóm này khai báo cho 9Router")),
     add("upstream.kind", "Chuẩn giao tiếp", select([{ value: "openai-compatible", label: "Tương thích OpenAI" }, { value: "anthropic-compatible", label: "Tương thích Anthropic" }])),
     add("upstream.baseUrl", "Địa chỉ API", text({ type: "url", placeholder: "https://" })),
@@ -116,6 +125,11 @@ export function createFleetForm(fleet, onSaved) {
     apiType.hidden = !openai;
     if (!openai) value.upstream.apiType = "chat";
     protocolRow.hidden = value.proxy.mode === "direct";
+    const facts = loadFacts(store.snapshot);
+    const suggested = Math.min(draft.saved("fleet.maxMembers") ?? 50, poolFloor(facts));
+    suggestNote.textContent = "Đề xuất theo tải hiện tại: " + suggested + " provider (tải đỉnh " + num(facts.peakActive) + " yêu cầu cùng lúc, cộng dự phòng).";
+    suggestButton.dataset.value = String(suggested);
+    suggestButton.hidden = value.count === suggested;
   }
   function check() {
     const wrong = {};
