@@ -595,13 +595,16 @@ def managed(exe):
     print("proxy-relay-managed-loopback", flush=True)
 
 
-def tunnel_event(app, since, name, started_epoch, seconds=6):
+def tunnel_event(app, since, name, started_epoch, trace=None, seconds=6):
     """The gateway's own tunnel event for a call that began at `started_epoch`."""
+    filters = {"area": "tunnel"}
+    if trace:
+        filters["trace"] = trace
     return wait_event(
         app.ctl, since,
         lambda rows: next((row for row in rows
                            if row.get("event") == name and row.get("at", 0) >= started_epoch), None),
-        name, seconds, area="tunnel")
+        name, seconds, **filters)
 
 
 def racing(exe):
@@ -729,9 +732,10 @@ def control_limits(exe):
             # The member probe dials the first round-robin turn; let it finish so the baseline turn
             # and the broken turn below are the next two turns.
             until(lambda: app.members(fleet)[0]["state"] == "ready", "member verified before the baseline")
+            tag = f"control-limits-{kind}-{attempts}-{delay}"
             cursor, started = last_event_id(app.ctl), int(time.time() * 1000)
-            expect(app.bridge(fleet)[0] == 200, "baseline turn")
-            used_url = tunnel_event(app, cursor, "tunnel_open", started)["proxy"]
+            expect(app.bridge(fleet, headers={"X-AnyDrip-Trace": tag + "-baseline"})[0] == 200, "baseline turn")
+            used_url = tunnel_event(app, cursor, "tunnel_open", started, tag + "-baseline")["proxy"]
             used = next(i for i, (_, address) in enumerate(servers) if address == used_url)
             # The next turn prefers the other route; break exactly that one.
             primary, healthy = servers[1 - used][0], servers[used][0]
@@ -742,7 +746,8 @@ def control_limits(exe):
             before = app.tunnel()
             posted = len(upstream.seen)
             cursor, started = last_event_id(app.ctl), int(time.time() * 1000)
-            status = app.bridge(fleet)[0]
+            trace = tag + "-call"
+            status = app.bridge(fleet, headers={"X-AnyDrip-Trace": trace})[0]
             success = attempts == 2
             expect((status == 200) is success, "distinct route attempt cap controls fallback")
             expect(len(upstream.seen) == posted + int(success), "racing admits exactly one POST or none")
@@ -753,13 +758,13 @@ def control_limits(exe):
             expect(after["limits"]["maxAttempts"] == attempts and after["limits"]["backupDelayMs"] == delay,
                    "effective route controls are observable")
             if success:
-                opened = tunnel_event(app, cursor, "tunnel_open", started)
+                opened = tunnel_event(app, cursor, "tunnel_open", started, trace)
                 expect(opened["proxy"] == healthy_url, "fallback completes through the healthy route")
                 expect(opened["setupMs"] <= budget + 250, "loopback setup stays bounded")
                 if kind == "blackhole" and delay:
                     expect(opened["setupMs"] >= 40, "explicit backup delay does not launch the secondary at once")
             else:
-                rejected = tunnel_event(app, cursor, "tunnel_rejected", started)
+                rejected = tunnel_event(app, cursor, "tunnel_rejected", started, trace)
                 expect(rejected["setupMs"] <= budget + 500, "loopback setup stays bounded")
             if kind == "blackhole":
                 expect(primary.accepted - accepted[0] >= 1,
