@@ -37,7 +37,7 @@
 
 **Nguyên nhân gốc**
 - `apps/supervisor/runtime.mjs:11-16`: `session` chỉ nằm trong bộ nhớ supervisor, khởi tạo `""` mỗi lần chạy.
-- `apps/supervisor/start.mjs:24-28`: `bootstrap` sinh mới mỗi lần chạy; `apps/supervisor/router-process.mjs:82-101`: `connect` trả cookie nhưng không có nơi lưu.
+- `apps/supervisor/start.mjs:21,33-37`: `bootstrap` sinh mới mỗi lần chạy; `apps/supervisor/router-process.mjs:82-101`: `connect` trả cookie nhưng không có nơi lưu.
 - `apps/supervisor/gateway-process.mjs:64-65`: gateway chỉ nhận `ANYDRIP_ROUTER_COOKIE` từ biến `session` trong bộ nhớ; sau restart không có cookie → 9Router trả 401 → `router.authenticated=false`, fleet `blocked 0/3` reason `router_unauthorized` đến khi đăng nhập lại.
 
 **Cách sửa**
@@ -123,7 +123,7 @@ ctest --test-dir out/release --output-on-failure        # 11/11 passed, 58.03s
 ## PR
 
 - Nhánh: `story/fix-supervisor-system`, tách từ `origin/main` `d133420`.
-- Commit: `c82f878` (`fix: sync supervisor system settings, keep router session, unblock status polls, grace cold start`), đã push lên `origin/story/fix-supervisor-system`.
+- Commit code: `c82f878` (`fix: sync supervisor system settings, keep router session, unblock status polls, grace cold start`); báo cáo được cập nhật trong commit kế tiếp trên cùng nhánh; đã push lên `origin/story/fix-supervisor-system`.
 - Lưu ý: git trên máy tự thêm trailer `Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>` vào commit (không tự thêm tay; muốn bỏ thì tắt ở Settings → Git & pull requests → You → Commit author).
 - File sửa: `apps/supervisor/{child-process,gateway-process,router-process,runtime,settings}.mjs`, `apps/gateway/{arguments,main}.cpp`, `components/control/src/ops/runtime.cpp`, `components/control/src/{context.hpp,admin.cpp}`, `CMakeLists.txt`, `tests/unit/arguments.cpp` (mới), `reports/ANYD-7.md` (mới).
 - Không sửa `config/settings.schema.json`, không sửa file ANYD-3/ANYD-6, không đụng live (20128/20129/20130/20148/20150/20240).
