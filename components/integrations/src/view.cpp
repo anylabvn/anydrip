@@ -44,6 +44,14 @@ J routerView(const RouterClient &router, const J &query) {
         return {{"nodes", nodes.value("nodes", J::array())},
                 {"connections", connections.value("connections", J::array())}};
     }
+    if (action == "combos") {
+        require(id.empty() || remoteId(id), "Mã nhóm mô hình không hợp lệ.");
+        J combos = router.call("GET", id.empty() ? "combos" : "combos/" + id);
+        clean(combos);
+        if (!id.empty())
+            return combos;
+        return {{"combos", combos.value("combos", J::array())}};
+    }
     require(action == "models", "Thao tác 9Router không được hỗ trợ.");
     require(id.empty() || remoteId(id), "Mã kết nối không hợp lệ.");
     // Model lists are upstream data, not configuration: passed through unchanged.

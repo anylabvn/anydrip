@@ -1,4 +1,8 @@
-"""Opt-in Windows packaging test. All provider traffic stays on loopback."""
+"""Opt-in Windows packaging test. All provider traffic stays on loopback.
+
+Runs the packaged launcher at dist/AnyDrip/AnyDrip.exe; build it first with
+`python scripts/package.py out/release`.
+"""
 
 import argparse, secrets, uuid
 import sys
@@ -28,6 +32,13 @@ def wait_for(predicate, seconds=50):
 
 def run(update=False):
     exe = ROOT / "dist" / "AnyDrip" / "AnyDrip.exe"
+    if not exe.is_file():
+        sys.exit(
+            f"Portable build not found: {exe}\n"
+            "This packaging test runs the built AnyDrip.exe launcher. Build it first:\n"
+            "  python scripts/package.py out/release\n"
+            "Then run: python tests/integration/managed.py"
+        )
     with (
         tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder,
         server() as s,

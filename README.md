@@ -158,15 +158,15 @@ tích hợp trên loopback.
 Các bài cần mạng, bản 9Router thật hoặc trình duyệt không nằm trong `ctest`:
 
 ```powershell
-python tests/integration/fleet_runtime.py out/release/anydrip.exe
+python tests/integration/fleet_runtime.py out/release/anydrip.exe --release state/releases/0.6.5
 python tests/integration/provider_runtime.py out/release/anydrip.exe --release state/releases/0.6.5
-python tests/integration/managed.py               # thêm --update để cập nhật ảnh chụp kỳ vọng
+python tests/integration/managed.py               # cần python scripts/package.py out/release trước; thêm --update để cập nhật ảnh chụp kỳ vọng
 node tests/console/fixture-server.mjs             # rồi: python tests/console/browser_check.py
 python tests/lab/harness.py out/release/anydrip.exe tests/lab/scenarios/recovery.json --report out/run.json
 ```
 
-`fleet_runtime.py` và `provider_runtime.py` dùng release 0.6.5 đã cache trong `state/releases/0.6.5`
-qua state tạm, không tải bản mới và không đọc database của bạn. Fixture là proxy loopback và một
+`fleet_runtime.py` và `provider_runtime.py` dùng release 0.6.5 đã cache (truyền qua `--release`,
+mặc định `state/releases/0.6.5`) qua state tạm, không tải bản mới và không đọc database của bạn. Fixture là proxy loopback và một
 origin cục bộ trả dữ liệu xác định: đây không phải bài thử nhà cung cấp thật, không đo hạn mức.
 
 ## An toàn

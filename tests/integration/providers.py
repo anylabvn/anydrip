@@ -302,8 +302,30 @@ def manager_hears_about_its_settings(exe):
     print("settings-reach-the-supervisor", flush=True)
 
 
+def router_views(exe):
+    with lab(exe, 0) as t, t.running():
+        expect(ctl(t.admin, "router", action="combos") == {"combos": []}, "empty combos view")
+        t.router.rows["combos"]["mine"] = {"id": "mine", "name": "lab-combo", "models": ["mine/a"],
+                                           "apiKey": "secret-hidden"}
+        expect(ctl(t.admin, "router", action="combos") ==
+               {"combos": [{"id": "mine", "name": "lab-combo", "models": ["mine/a"]}]},
+               "combos view lists rows and redacts secrets")
+        expect(ctl(t.admin, "router", action="combos", id="mine") ==
+               {"id": "mine", "name": "lab-combo", "models": ["mine/a"]}, "single combo view")
+        status, value = control(t.admin, "router", action="combos", id="bad/id")
+        expect(status == 400 and value["error"] == "invalid_request", "combo id is validated")
+        status, value = control(t.admin, "router", action="combos", id="missing")
+        expect(status == 400 and value["error"] == "router_failed", "missing combo is reported")
+    with tempfile.TemporaryDirectory() as folder, gateway(exe, "http://127.0.0.1:1", folder,
+                                                         env=environment()) as (_, admin):
+        status, value = control(admin, "router", action="combos")
+        expect(status == 400 and value["error"] == "router_failed" and "GET combos" in value["message"],
+               "unreachable router is reported")
+    print("router-views", flush=True)
+
+
 CASES = (manager_hears_about_its_settings, one_command_provisioning, restart_and_partial_failure, refusals_keep_the_member,
-         dead_proxy_replaces_member, reasons_and_input, stored_profiles_become_fleets)
+         dead_proxy_replaces_member, reasons_and_input, stored_profiles_become_fleets, router_views)
 
 
 if __name__ == "__main__":
