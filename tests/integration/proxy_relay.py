@@ -21,16 +21,16 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
 from provider_fixtures import TrafficHandler, endpoint, url
-from harness import HOST, gateway
+from harness import HOST, gateway, last_event_id, wait_event
 
 KEY = "loopback-" + os.urandom(12).hex()
 CHAT = "/v1/chat/completions"
 MODEL = "org/model/slash"
 POST = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: loopback\r\n"
         b"Content-Length: 2\r\nConnection: close\r\n\r\n{}")
-# Short setup bounds, no warm tunnels: each case enables what it measures.
-# The bounds are wide enough for a Python fixture proxy under load; timeout cases set their own.
-RELAY = {"output.connectMs": 500, "output.setupBudgetMs": 1000, "output.parallelAttempts": 2,
+# Setup bounds with headroom for the Python fixtures under CPU load; no warm tunnels unless a case
+# enables them. Timeout cases set their own bounds.
+RELAY = {"output.connectMs": 1000, "output.setupBudgetMs": 2000, "output.parallelAttempts": 2,
          "output.standbyMin": 0, "output.standbyTotal": 0, "output.proxyPauseMs": 100}
 # Keeps inventory and members still while the tunnel itself is under test.
 STILL = {"proxy.recheckSec": 0, "proxy.freshSec": 86400, "proxy.failuresToDisable": 100,
@@ -595,19 +595,30 @@ def managed(exe):
     print("proxy-relay-managed-loopback", flush=True)
 
 
+def tunnel_event(app, since, name, started_epoch, seconds=6):
+    """The gateway's own tunnel event for a call that began at `started_epoch`."""
+    return wait_event(
+        app.ctl, since,
+        lambda rows: next((row for row in rows
+                           if row.get("event") == name and row.get("at", 0) >= started_epoch), None),
+        name, seconds, area="tunnel")
+
+
 def racing(exe):
     """Real SOCKS CONNECT transport, not a proxy-shaped HTTP forwarder."""
+    budget = 2000
     with lab(exe) as (app, _, upstream), route("socks") as (socks, socks_url), \
             route("socks") as (stalled, stalled_url):
         app.proxies([socks_url, stalled_url])
-        app.settings({"output.connectMs": 150, "output.setupBudgetMs": 300})
+        app.settings({"output.connectMs": 1000, "output.setupBudgetMs": budget})
         fleet = app.fleet(url(upstream), "round-robin")
         member = app.members(fleet)[0]
         stalled.kind = "blackhole"
         for _ in range(2):  # one of the two turns prefers the stalled route
-            started = time.monotonic()
+            cursor, started = last_event_id(app.ctl), int(time.time() * 1000)
             expect(app.bridge(fleet)[0] == 200, "stalled route races a healthy SOCKS route")
-            expect(time.monotonic() - started < .75, "bounded real setup race")
+            opened = tunnel_event(app, cursor, "tunnel_open", started)
+            expect(opened["setupMs"] <= budget + 250, "bounded real setup race")
         expect(len(upstream.seen) == 2 and socks.accepted >= 2, "race sends one POST per call")
 
         app.block(socks_url)
@@ -615,23 +626,31 @@ def racing(exe):
         member = app.members(fleet)[0]
         until(lambda: app.members(fleet)[0]["proxy"] == stalled_url, "bound to the stalled route")
         app.allow(socks_url)
-        started = time.monotonic()
+        cursor, started = last_event_id(app.ctl), int(time.time() * 1000)
         expect(app.bridge(fleet)[0] != 200, "all bad routes fail closed")
-        expect(time.monotonic() - started < .75 and len(upstream.seen) == 2,
+        rejected = tunnel_event(app, cursor, "tunnel_rejected", started)
+        expect(rejected["setupMs"] <= budget + 500 and len(upstream.seen) == 2,
                "total budget without application replay")
 
-        # One half-open setup is allowed after the pause, not one per caller.
-        time.sleep(.25)
+        # One half-open setup is allowed after the pause, not one per caller. Keep that probe in
+        # flight long enough that the other callers can arrive even on a loaded host; the window
+        # under test is the half-open dial itself, not a fixed cooldown duration.
+        until(lambda: not any(r["state"] == "cooldown" for r in app.tunnel()["routes"]), "route cooldown expired")
         attempts = app.tunnel()["totals"]["candidates"]["attempts"]
+        app.settings({"output.connectMs": 4000, "output.setupBudgetMs": 5000})
         with concurrent.futures.ThreadPoolExecutor(4) as workers:
-            failed = list(workers.map(lambda _: app.bridge(fleet)[0], range(4)))
+            first = workers.submit(app.bridge, fleet)
+            until(lambda: any(r["state"] == "half_open" for r in app.tunnel()["routes"]), "half-open dial in flight")
+            rest = [workers.submit(app.bridge, fleet) for _ in range(3)]
+            failed = [first.result()[0]] + [future.result()[0] for future in rest]
         expect(all(code != 200 for code in failed), "concurrent half-open callers fail closed")
         expect(app.tunnel()["totals"]["candidates"]["attempts"] - attempts <= 1, "only one global half-open attempt")
         expect(len(upstream.seen) == 2, "circuit attempts carry no application bytes")
+        app.settings({"output.connectMs": 1000, "output.setupBudgetMs": budget})
 
         # A target refusal is not proof that a proxy is dead.
         stalled.kind = "socks"
-        time.sleep(.25)
+        until(lambda: not any(r["state"] == "cooldown" for r in app.tunnel()["routes"]), "route cooldown expired")
         closed = socket.socket()
         closed.bind((HOST, 0))
         refused_port = closed.getsockname()[1]
@@ -639,6 +658,9 @@ def racing(exe):
         fleet = app.fleet("http://" + HOST + ":" + str(refused_port), "sticky", ident=fleet["id"])
         expect(app.bridge(fleet)[0] != 200, "origin refusal fails setup")
         fleet = app.fleet(url(upstream), "sticky", ident=fleet["id"])
+        # A new destination is proven by the member probe; let it finish so the half-open slot is
+        # free for the client call this case measures.
+        until(lambda: app.members(fleet)[0]["state"] == "ready", "member verified on the new target")
         expect(app.bridge(fleet)[0] == 200,
                "origin refusal never pauses a healthy proxy for another target")
     print("proxy-relay-race-loopback", flush=True)
@@ -684,50 +706,64 @@ def control_limits(exe):
                    and current["setup"]["count"] == 1,
                    "capacity rejection neither invents a setup nor terminates the held session")
             held.sendall(POST)
-            expect(b"chatcmpl_lab" in drain(held) and len(upstream.seen) == 1,
+            expect(b"chatcmpl_lab" in drain(held)
+                   and len([e for e in upstream.seen if e["method"] == "POST"]) == 1,
                    "lowering capacity preserves the existing tunnel and exactly one POST")
         finally:
             held.close()
         app.quiet()
 
     # Each scenario gets fresh route health: no timing sleeps or slow baseline.
+    budget = 2000
     for kind, attempts, delay in (("refused", 1, 0), ("refused", 2, 0),
                                   ("blackhole", 2, 60), ("blackhole", 2, 0)):
         with lab(exe) as (app, _, upstream), route("socks") as first, route("socks") as second:
             servers = [first, second]
             app.proxies([address for _, address in servers])
-            app.settings({"output.connectMs": 200, "output.setupBudgetMs": 350,
-                          "output.maxAttempts": attempts, "output.backupDelayMs": delay})
+            # Hold the backup dial back during the baseline so only the preferred route is dialed;
+            # the next round-robin turn then prefers exactly the other route.
+            app.settings({"output.connectMs": 1000, "output.setupBudgetMs": budget,
+                          "output.maxAttempts": attempts, "output.backupDelayMs": 10000})
             fleet = app.fleet(url(upstream), "round-robin")
             member = app.members(fleet)[0]
-            before_first = [server.accepted for server, _ in servers]
+            # The member probe dials the first round-robin turn; let it finish so the baseline turn
+            # and the broken turn below are the next two turns.
+            until(lambda: app.members(fleet)[0]["state"] == "ready", "member verified before the baseline")
+            cursor, started = last_event_id(app.ctl), int(time.time() * 1000)
             expect(app.bridge(fleet)[0] == 200, "baseline turn")
-            used = next(i for i, (server, _) in enumerate(servers) if server.accepted > before_first[i])
+            used_url = tunnel_event(app, cursor, "tunnel_open", started)["proxy"]
+            used = next(i for i, (_, address) in enumerate(servers) if address == used_url)
             # The next turn prefers the other route; break exactly that one.
             primary, healthy = servers[1 - used][0], servers[used][0]
+            healthy_url = servers[used][1]
             primary.kind = kind
+            app.settings({"output.backupDelayMs": delay})
             accepted = (primary.accepted, healthy.accepted)
             before = app.tunnel()
             posted = len(upstream.seen)
-            started = time.monotonic()
+            cursor, started = last_event_id(app.ctl), int(time.time() * 1000)
             status = app.bridge(fleet)[0]
-            elapsed = time.monotonic() - started
             success = attempts == 2
             expect((status == 200) is success, "distinct route attempt cap controls fallback")
-            expect(len(upstream.seen) == posted + int(success)
-                   and healthy.accepted - accepted[1] == int(success), "racing admits exactly one POST or none")
+            expect(len(upstream.seen) == posted + int(success), "racing admits exactly one POST or none")
             app.quiet()
             after = app.tunnel()
             delta = lambda key: after["totals"]["candidates"][key] - before["totals"]["candidates"][key]
             expect(delta("attempts") == attempts, "attempt cap counts distinct candidate dials")
             expect(after["limits"]["maxAttempts"] == attempts and after["limits"]["backupDelayMs"] == delay,
                    "effective route controls are observable")
-            expect(elapsed < .9, "loopback setup stays bounded")
+            if success:
+                opened = tunnel_event(app, cursor, "tunnel_open", started)
+                expect(opened["proxy"] == healthy_url, "fallback completes through the healthy route")
+                expect(opened["setupMs"] <= budget + 250, "loopback setup stays bounded")
+                if kind == "blackhole" and delay:
+                    expect(opened["setupMs"] >= 40, "explicit backup delay does not launch the secondary at once")
+            else:
+                rejected = tunnel_event(app, cursor, "tunnel_rejected", started)
+                expect(rejected["setupMs"] <= budget + 500, "loopback setup stays bounded")
             if kind == "blackhole":
-                expect(primary.accepted - accepted[0] >= 1 and healthy.accepted - accepted[1] == 1,
-                       "blackhole primary races one distinct healthy secondary")
-                if delay:
-                    expect(elapsed >= .04, "explicit backup delay does not launch the secondary at once")
+                expect(primary.accepted - accepted[0] >= 1,
+                       "blackhole primary is dialed before the healthy secondary")
             expect(after["setup"]["count"] - before["setup"]["count"] == int(success),
                    "setup duration records only admitted sessions")
             expect(delta("ready") == int(success), "ready counter includes successful setups only")

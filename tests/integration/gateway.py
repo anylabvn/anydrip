@@ -83,8 +83,17 @@ def queueing(ctl, port, s):
         assert future.result()[0] == 200
         configure(ctl, input_queueSize=20, input_maxActive=4, input_rules={"provider:opencode": {"gapMs": 80}})
         list(t.map(lambda i: call(port, "gap"), range(3)))
-        stamps = [when for case, when, *_ in s.seen if case == "gap"]
-        assert min(b - a for a, b in zip(stamps, stamps[1:])) > 0.06, stamps
+        # The gap is enforced between dispatches to 9Router. Measure the gateway's own dispatch
+        # events (keyed by the trace id forwarded to 9Router) instead of arrival times at the
+        # loopback fixture, which jitter under load.
+        traces = [headers.get("X-AnyDrip-Trace") for case, _, _, headers in s.seen if case == "gap"]
+        assert len(traces) == 3 and all(traces), traces
+        stamps = sorted(
+            wait_event(ctl, 0, lambda rows: next((row for row in rows if row["event"] == "dispatched"), None),
+                       "dispatched " + trace, trace=trace, area="request")["at"]
+            for trace in traces
+        )
+        assert min(b - a for a, b in zip(stamps, stamps[1:])) >= 75, stamps
         configure(ctl, input_rules={})
     ctl("queue", action="drain")
     assert call(port, "drain")[0] == 503
@@ -116,8 +125,14 @@ def live_reconfiguration(ctl, port, s):
     before = len([1 for case, *_ in s.seen if case == "normal"])
     for _ in range(3):
         assert call(port)[0] == 200
-    starts = [when for case, when, *_ in s.seen if case == "normal"][before:]
-    assert len(starts) == 3 and starts[2] - starts[0] > 0.9, ("per-second limit holds the third request", starts)
+    traces = [headers.get("X-AnyDrip-Trace") for case, _, _, headers in s.seen if case == "normal"][before:]
+    assert len(traces) == 3 and all(traces), traces
+    starts = sorted(
+        wait_event(ctl, 0, lambda rows: next((row for row in rows if row["event"] == "dispatched"), None),
+                   "dispatched " + trace, trace=trace, area="request")["at"]
+        for trace in traces
+    )
+    assert starts[2] - starts[0] > 0.95, ("per-second limit holds the third request", starts)
     assert refused(ctl.port, "settings", values={"input.maxActive": 0})
     assert ctl("monitor")["input"]["limits"]["active"] == 1, "a rejected patch changes nothing"
     configure(ctl, input_maxActive=4, input_maxPerSecond=0, router_timeoutMs=120000)

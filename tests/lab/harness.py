@@ -208,6 +208,27 @@ def control(port, op, **kwargs):
     return json.loads(body)
 
 
+def events(ctl, since=0, **filters):
+    """Stored events after id `since`, oldest first."""
+    rows = ctl("events", filter=filters, limit=1000)["rows"]
+    return sorted((row for row in rows if row["id"] > since), key=lambda row: row["id"])
+
+
+def last_event_id(ctl):
+    rows = ctl("events", limit=1)["rows"]
+    return rows[0]["id"] if rows else 0
+
+
+def wait_event(ctl, since, pick, label, seconds=6, **filters):
+    """Polls stored events after `since` until `pick(rows)` returns a truthy value."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if value := pick(events(ctl, since, **filters)):
+            return value
+        time.sleep(0.05)
+    raise AssertionError("timed out: " + label)
+
+
 @contextlib.contextmanager
 def gateway(exe, up, state, env=None):
     api, admin = free(), free()
