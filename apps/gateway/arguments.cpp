@@ -2,6 +2,28 @@
 #include "anydrip/network/transport.hpp"
 
 namespace anydrip {
+namespace {
+// A loopback --router URL names the 9Router port the gateway talks to.
+void mapRouterPort(Arguments &a) {
+    if (a.router.empty() || a.settings.contains("system.routerPort"))
+        return;
+    const std::string scheme = "http://";
+    if (!a.router.starts_with(scheme))
+        return;
+    const auto rest = a.router.substr(scheme.size());
+    const auto authority = rest.substr(0, rest.find('/'));
+    const auto colon = authority.rfind(':');
+    if (colon == std::string::npos)
+        return;
+    const auto host = authority.substr(0, colon);
+    if (host != "127.0.0.1" && host != "localhost")
+        return;
+    const int port = number(authority.substr(colon + 1), -1);
+    if (port > 0 && port <= 65535)
+        a.settings["system.routerPort"] = port;
+}
+} // namespace
+
 Arguments parseArguments(int argc, char **argv) {
     Arguments a;
     const std::map<std::string, std::string *> texts = {
@@ -21,7 +43,14 @@ Arguments parseArguments(int argc, char **argv) {
         }
         require(i + 1 < argc, "Missing value for " + tag(key, "option"));
         const std::string value = argv[++i];
-        if (const auto text = texts.find(key); text != texts.end())
+        if (key == "--set") {
+            const auto split = value.find('=');
+            require(split != std::string::npos && split > 0, "Invalid setting " + tag(value, ""));
+            const auto name = value.substr(0, split);
+            const J parsed = parse(value.substr(split + 1));
+            require(!parsed.is_discarded(), "Invalid value for " + tag(name, "setting"));
+            a.settings[name] = parsed;
+        } else if (const auto text = texts.find(key); text != texts.end())
             *text->second = value;
         else if (const auto plain = settingTexts.find(key); plain != settingTexts.end())
             a.settings[plain->second] = value;
@@ -30,6 +59,7 @@ Arguments parseArguments(int argc, char **argv) {
         else
             require(false, "Unknown option " + tag(key, ""));
     }
+    mapRouterPort(a);
     return a;
 }
 

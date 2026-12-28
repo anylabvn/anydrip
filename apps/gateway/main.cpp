@@ -9,7 +9,7 @@ namespace anydrip {
 namespace {
 constexpr auto usage =
     "anydrip [--port N] [--listen IP] [--router URL] [--admin N] [--prefix /base] [--probe URL] "
-    "[--state DIR] [--ui DIR] [--sources DIR] [--connections N] [--config FILE]";
+    "[--state DIR] [--ui DIR] [--sources DIR] [--connections N] [--config FILE] [--set KEY=JSON]";
 // The admin listener is only ever reachable from this machine.
 constexpr auto adminAddress = "127.0.0.1";
 // A managed call holds a /bridge and a CONNECT connection; the rest serve the console.

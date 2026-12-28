@@ -31,7 +31,7 @@ struct ControlContext {
     std::map<std::string, RelayLease> leases;           // keyed by relay user name
     std::map<std::string, std::size_t> turns;           // round-robin position per fleet
     std::map<std::string, Tick> problemSince;
-    asio::thread_pool control{1}, views{1};             // views: blocking read-only calls
+    asio::thread_pool control{1}, views{1}, status{1};  // views: blocking read-only calls; status: runtime polls
     std::unique_ptr<Supply> supply;
     std::unique_ptr<Reconciler> reconciler;
     std::unique_ptr<RouterWatch> watch;

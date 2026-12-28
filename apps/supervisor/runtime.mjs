@@ -1,4 +1,7 @@
 // Lifecycle of both children and the actions the console can ask for.
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { apply, needsRestart } from "./settings.mjs";
 import { free } from "./network.mjs";
 import { atomic } from "./releases.mjs";
@@ -8,6 +11,23 @@ const replyFlushMs = 500;
 
 export function createRuntime({ context, router, gateway, releases }) {
   const settings = () => context.settings;
+  const sessionFile = path.join(path.dirname(context.file), "router-session.json");
+  const validSession = (value) =>
+    typeof value === "string" &&
+    value.startsWith("auth_token=") &&
+    !/[\r\n;]/.test(value);
+  async function loadSession() {
+    try {
+      if (!existsSync(sessionFile)) return "";
+      const stored = JSON.parse(await readFile(sessionFile, "utf8"));
+      return validSession(stored?.session) ? stored.session : "";
+    } catch {
+      return "";
+    }
+  }
+  async function saveSession(cookie) {
+    if (validSession(cookie)) await atomic(sessionFile, { session: cookie });
+  }
   let wanted = context.settings["system.startRouter"],
     busy = false,
     fault = "",
@@ -101,7 +121,13 @@ export function createRuntime({ context, router, gateway, releases }) {
       switch (q.action) {
         case "connect": {
           const setup = releases.setupNeeded();
-          session = await router.connect(q.password, setup);
+          const cookie = await router.connect(q.password, setup);
+          session = cookie;
+          try {
+            await saveSession(cookie);
+          } catch (e) {
+            fault = e.message;
+          }
           if (setup) await releases.markConfigured();
           return { session, connected: true };
         }
@@ -196,6 +222,7 @@ export function createRuntime({ context, router, gateway, releases }) {
 
   async function start(url) {
     managerURL = url;
+    session = await loadSession();
     await checkPorts(settings());
     await persist();
     await releases.save();

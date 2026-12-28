@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ready, stopChild, live } from "./child-process.mjs";
 import { loopback } from "./network.mjs";
+import { owned } from "./settings.mjs";
 
 const commandTimeoutMs = 2500; // loopback control call
 const drainPollMs = 200,
@@ -56,6 +57,8 @@ export function createGateway({ binary, state, stopKey, settings, onError }) {
       c["system.connections"],
     ];
     if (c["system.prefix"]) args.push("--prefix", c["system.prefix"]);
+    // The supervisor owns these settings; the gateway must show and compare the same values.
+    for (const key of owned) args.push("--set", `${key}=${JSON.stringify(c[key])}`);
     const env = {
       ...process.env,
       ANYDRIP_MANAGER: managerURL,

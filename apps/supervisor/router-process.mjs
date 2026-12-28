@@ -33,6 +33,7 @@ export function createRouter({ releases, bootstrap, settings }) {
   async function start(slot, data) {
     const entry = await install(releases, slot, installOptions());
     const port = settings()["system.routerPort"];
+    const cold = !existsSync(path.join(data, "configured"));
     await free(port);
     await mkdir(data, { recursive: true });
     const env = {
@@ -54,8 +55,12 @@ export function createRouter({ releases, bootstrap, settings }) {
       stdio: "ignore",
     });
     const limit = settings()["system.startTimeoutSec"] * 1000;
-    await ready(child, url() + "/api/settings", [200, 401], limit);
-    await ready(child, url() + "/dashboard", [200, 302, 307, 308], limit);
+    // A cold data directory makes 9Router initialize on first start; on a loaded machine
+    // both cold and warm starts can take longer than the normal health-check timeout.
+    const grace = cold ? Math.min(limit * 5, 120_000) : Math.min(limit * 2, 60_000);
+    const deadline = Date.now() + limit + grace;
+    await ready(child, url() + "/api/settings", [200, 401], Math.max(1000, deadline - Date.now()));
+    await ready(child, url() + "/dashboard", [200, 302, 307, 308], Math.max(limit, deadline - Date.now()));
   }
 
   async function request(route, method, body, cookie) {

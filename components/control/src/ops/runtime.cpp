@@ -38,14 +38,17 @@ void runtime(ControlContext &c, Request request) {
         request.done()(J::object());
         return;
     }
-    if (managerBusy.exchange(true))
+    const bool statusOnly = action == "status";
+    if (!statusOnly && managerBusy.exchange(true))
         throw ApiError("runtime_busy", "Đang có thao tác hệ thống khác.");
     // Released when the last copy of the job goes, however the job ended.
-    const std::shared_ptr<void> busy(nullptr, [](void *) { managerBusy = false; });
+    const std::shared_ptr<void> busy =
+        statusOnly ? std::shared_ptr<void>()
+                   : std::shared_ptr<void>(nullptr, [](void *) { managerBusy = false; });
     // The control thread must stay free while the manager works.
-    c.post([&c, request, manager, busy] {
+    c.post([&c, request, manager, busy, statusOnly] {
         const int timeout = c.settings->integer("system.managerTimeoutSec") * msPerSecond;
-        offload(c, request, [&c, request, manager, timeout, busy] {
+        auto job = [&c, request, manager, timeout, busy] {
             const auto response = fetch(manager, timeout, "", "POST", dump(request.q));
             J reply = parse(response.data);
             std::string extra;
@@ -65,7 +68,13 @@ void runtime(ControlContext &c, Request request) {
                     c.log("system", "runtime_" + op, {{"ok", ok}});
                 });
             request.reply(std::move(reply), extra);
-        });
+        };
+        if (statusOnly)
+            postGuarded(c.status, std::move(job), [request] {
+                request.done()({{"error", "internal"}, {"message", "Không thực hiện được lệnh này."}});
+            });
+        else
+            offload(c, request, std::move(job));
     });
 }
 } // namespace anydrip::ops

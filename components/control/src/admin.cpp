@@ -170,6 +170,8 @@ void Admin::join() {
     auto &c = *context;
     if (!c.alive->exchange(false))
         return;
+    c.status.stop();
+    c.status.join();
     c.views.stop();
     c.views.join();
     c.control.join();

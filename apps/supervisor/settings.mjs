@@ -6,7 +6,7 @@ import { copyFile, readFile } from "node:fs/promises";
 const schema = JSON.parse(
   await readFile(new URL("../../config/settings.schema.json", import.meta.url)),
 );
-const owned = [
+export const owned = [
   "system.listen",
   "system.gatewayPort",
   "system.routerPort",
