@@ -2,24 +2,6 @@
 #include <asio/write.hpp>
 
 namespace anydrip {
-std::shared_ptr<ProxyRelay::State::Tunnel> ProxyRelay::State::takeWarm(const std::shared_ptr<Session> &s,
-                                                                       const std::string &proxy) {
-    std::vector<std::shared_ptr<Tunnel>> stale;
-    std::shared_ptr<Tunnel> found;
-    for (const auto &[tid, t] : tunnels) {
-        if (t->session || !t->ready || t->validating || t->destination != s->destination || t->claim.proxy != proxy)
-            continue;
-        if (cleanWarm(t)) {
-            found = t;
-            break;
-        }
-        stale.push_back(t);
-    }
-    for (const auto &t : stale)
-        retireDead(t);
-    return found;
-}
-
 void ProxyRelay::State::launch(const std::shared_ptr<Session> &s, bool racing) {
     if (stopped || s->established || s->winner || s->validating)
         return;
@@ -30,7 +12,39 @@ void ProxyRelay::State::launch(const std::shared_ptr<Session> &s, bool racing) {
         if (it != tunnels.end() && it->second->ready && routes.allowed(s->lease, it->second->claim.proxy))
             return choose(s, it->second, false);
     }
+    if (s->lease.preemptWarm) {
+        std::vector<std::uint64_t> stale;
+        for (const auto &[tid, t] : tunnels)
+            if (!t->session && t->claim.scope != s->lease.scope &&
+                std::find(s->lease.routes.begin(), s->lease.routes.end(), t->claim.proxy) != s->lease.routes.end())
+                stale.push_back(tid);
+        for (const auto id : stale)
+            closeTunnel(id, "ineligible");
+    }
     const auto candidates = routes.ranked(s->lease, s->authority, &metrics.cooldownSkipped);
+    std::unordered_map<std::string, std::vector<std::shared_ptr<Tunnel>>> warmByProxy;
+    for (const auto &[tid, t] : tunnels) {
+        if (t->session || !t->ready || t->validating || t->destination != s->destination)
+            continue;
+        warmByProxy[t->claim.proxy].push_back(t);
+    }
+    auto takeWarm = [&](const std::string &proxy) {
+        const auto it = warmByProxy.find(proxy);
+        if (it == warmByProxy.end())
+            return std::shared_ptr<Tunnel>{};
+        std::vector<std::shared_ptr<Tunnel>> stale;
+        std::shared_ptr<Tunnel> found;
+        for (const auto &t : it->second) {
+            if (cleanWarm(t)) {
+                found = t;
+                break;
+            }
+            stale.push_back(t);
+        }
+        for (const auto &t : stale)
+            retireDead(t);
+        return found;
+    };
     int opening = int(s->candidates.size());
     const int limit = racing ? cfg.parallel : 1;
     auto mayTry = [&](const std::string &proxy) {
@@ -46,7 +60,7 @@ void ProxyRelay::State::launch(const std::shared_ptr<Session> &s, bool racing) {
         s->attempted.insert(proxy);
         // Warmth is a transport optimization, not a routing preference: consult the cache only
         // when this route would be attempted anyway.
-        if (const auto warm = takeWarm(s, proxy)) {
+        if (const auto warm = takeWarm(proxy)) {
             ++metrics.warmHits;
             warm->session = s->id;
             warm->lease = s->lease;
@@ -106,6 +120,7 @@ void ProxyRelay::State::parkLosers(const std::shared_ptr<Session> &s, std::uint6
             continue;
         const auto loser = it->second;
         loser->session = 0;
+        loser->warmAttempt = true; // a parked race dial is now a standby dial, not a request attempt
         if (!routes.allowed(s->lease, loser->claim.proxy)) {
             closeTunnel(id, "ineligible");
             continue;

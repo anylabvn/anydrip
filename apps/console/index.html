@@ -2,7 +2,9 @@
 <html lang="vi" data-theme="light">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f1f4f9" />
     <title>AnyDrip</title>
     <link rel="stylesheet" href="/css/tokens.css" />
     <link rel="stylesheet" href="/css/layout.css" />
@@ -14,42 +16,54 @@
   <body>
     <a class="skip" href="#main" id="skip">Tới nội dung chính</a>
     <header id="topbar">
-      <div class="conn">
+      <div class="brand-wrap">
+        <button type="button" class="icon-button" id="sidebar-toggle" aria-label="Ẩn hoặc hiện thanh bên" title="Ẩn/hiện thanh bên ( [ )"></button>
+        <a class="brand" href="#overview" title="AnyDrip">
+          <span class="brand-mark"><img src="/anylab-logo.png" alt="" /></span>
+          <span class="brand-text"><b>AnyDrip</b><small>Relay Console</small></span>
+        </a>
+      </div>
+      <button type="button" class="search-trigger" id="command-open" aria-label="Tìm kiếm và lệnh">
+        <span class="search-icon" aria-hidden="true"></span>
+        <span class="search-text">Tìm trang, nhóm hoặc lệnh…</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+      <div class="topbar-spacer"></div>
+      <div class="live-chip" id="live-chip" title="Kết nối tới AnyDrip">
         <i class="led" id="conn-led" aria-hidden="true"></i>
-        <select id="conn-select" aria-label="Kết nối"></select>
-        <button type="button" class="icon-button" id="refresh" title="Đọc lại số liệu" aria-label="Đọc lại số liệu">↻</button>
+        <span id="live-text">Đang kết nối</span>
       </div>
       <div class="tool-actions">
-        <button type="button" class="tool-action" id="pause-input">Tạm dừng nhận</button>
-        <button type="button" class="tool-action danger-text" id="quick-stop">Dừng nhanh</button>
+        <button type="button" class="tool-action" id="pause-input" aria-label="Tạm dừng nhận" title="Tạm dừng hoặc nhận lại yêu cầu"></button>
+        <button type="button" class="tool-action danger-text" id="quick-stop" aria-label="Dừng nhanh" title="Ngừng nhận và chờ các yêu cầu đang chạy xong"></button>
         <span class="tool-sep" aria-hidden="true"></span>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button type="button" class="tool-action" id="save-flash">Ghi cấu hình</button>
+        <button type="button" class="tool-action has-count" id="save-flash" aria-label="Ghi cấu hình" title="Xem và ghi các thay đổi cấu hình"></button>
         <div class="menu-wrap">
-          <button type="button" class="tool-action" id="config-menu" aria-haspopup="menu" aria-expanded="false">Cấu hình ▾</button>
-          <div class="menu" id="config-menu-list" role="menu" hidden></div>
+          <button type="button" class="tool-action" id="config-menu" aria-haspopup="menu" aria-expanded="false" aria-controls="config-menu-list" aria-label="Cấu hình"></button>
+          <div class="menu" id="config-menu-list" role="menu" aria-label="Cấu hình" hidden></div>
         </div>
         <span class="tool-sep" aria-hidden="true"></span>
         <div class="menu-wrap">
-          <button type="button" class="tool-action" id="theme-menu" aria-haspopup="menu" aria-expanded="false">Giao diện ▾</button>
-          <div class="menu" id="theme-menu-list" role="menu" hidden></div>
+          <button type="button" class="icon-button" id="theme-menu" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu-list" aria-label="Giao diện" title="Giao diện"></button>
+          <div class="menu right" id="theme-menu-list" role="menu" aria-label="Giao diện" hidden></div>
         </div>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <a class="tool-action optional" href="#charts" title="Biểu đồ và số liệu trực tiếp">Biểu đồ</a>
-        <div class="layout-toggles" role="group" aria-label="Bố cục thẻ số"></div>
+        <button type="button" class="icon-button problems-button" id="problems-button" aria-label="Vấn đề đang mở" aria-controls="problems-pop" title="Vấn đề đang mở"></button>
+        <button type="button" class="icon-button" id="shortcuts-button" aria-label="Phím tắt" title="Phím tắt ( ? )"></button>
+        <button type="button" class="icon-button" id="density-toggle" aria-label="Mật độ bảng" aria-pressed="false" title="Mật độ bảng: thoáng"></button>
+        <div class="layout-toggles" role="group" aria-label="Bố cục khung"></div>
       </div>
-      <a class="brand" href="#overview" title="AnyDrip">
-        <img src="/anylab-logo.png" alt="" />
-        <span class="brand-text"><b>AnyDrip</b><small>Relay console</small></span>
-      </a>
     </header>
     <nav id="tree" aria-label="Các trang"></nav>
+    <div id="sidebar-scrim" hidden></div>
     <main id="main" tabindex="-1">
       <div id="banner" role="alert" hidden></div>
       <div id="view"></div>
     </main>
     <footer id="status" aria-label="Trạng thái"></footer>
-    <div id="toast" role="status" aria-live="polite" hidden></div>
+    <div id="toast" role="region" aria-label="Thông báo" hidden></div>
+    <div class="problems-pop" id="problems-pop" role="region" aria-label="Vấn đề đang mở" tabindex="-1" hidden></div>
+    <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
     <noscript>AnyDrip cần JavaScript để hiển thị trang này.</noscript>
   </body>
 </html>

@@ -7,7 +7,7 @@ namespace anydrip {
 struct OutputCandidate {
     std::string member; // pool member this candidate belongs to; reported in the outcome
     std::string url;    // absolute upstream URL including the API path
-    enum class Auth { Bearer, ApiKey } auth = Auth::Bearer;
+    enum class Auth { Bearer, ApiKey, None } auth = Auth::Bearer; // None: no credential
     std::string credential;
     Headers identity;       // identity headers; replace any client copy
     std::string userAgent;  // empty: keep the client's
@@ -21,6 +21,7 @@ struct OutputTarget {
     std::string fleet, provider;
     std::vector<OutputCandidate> candidates; // ordered, best first; one candidate is a list of one
     bool proxyRequired = true;               // only an explicit direct fleet sets false
+    Tick timeoutMs = 0;                      // 0: the relay's configured provider call timeout
     std::vector<std::string> inputModels;    // client model names that can reach this provider
 };
 
@@ -33,7 +34,8 @@ struct Correlation {
 struct OutputAttempt {
     std::string member, proxy, error;
     int status = 0;
-    Tick ms = 0;
+    Tick ms = 0, retryAfterMs = 0;
+    bool shielded = false, established = false, proxyFailure = false;
 };
 
 // Facts observed for one exchange. `member` and `proxy` name the candidate that produced the final
@@ -42,6 +44,7 @@ struct OutputOutcome {
     std::string requestId, fleet, provider, member, proxy, error;
     int status = 0, attempts = 0;
     bool cancelled = false, committed = false, shielded = false, established = false, proxyFailure = false;
+    bool probe = false; // this exchange was the member's own verification probe
     std::vector<OutputAttempt> tries;
     Tick retryAfterMs = 0, ms = 0, ttfbMs = 0;
 };

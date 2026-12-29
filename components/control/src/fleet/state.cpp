@@ -55,7 +55,8 @@ J FleetState::json() const {
     for (const auto &member : members)
         list.push_back(member.json());
     return {{"fleet", fleet.json()}, {"members", list}, {"credential", credential},
-            {"nodeId", nodeId}, {"connectionId", connectionId}, {"removing", removing}, {"revision", revision},
+            {"nodeId", nodeId}, {"connectionId", connectionId}, {"proxyPoolId", proxyPoolId},
+            {"removing", removing}, {"revision", revision},
             {"replacements", replacements}, {"attempts", attempts}, {"refusals", refusals},
             {"windowFrom", windowFrom}};
 }
@@ -72,6 +73,7 @@ FleetState FleetState::from(const J &stored) {
     s.credential = str(stored, "credential");
     s.nodeId = str(stored, "nodeId");
     s.connectionId = str(stored, "connectionId");
+    s.proxyPoolId = str(stored, "proxyPoolId");
     s.removing = stored.value("removing", false);
     s.revision = stored.value("revision", 0);
     s.replacements = stored.value("replacements", J::array());

@@ -27,7 +27,8 @@ const tables = {
     input: ["Relay đầu vào"], router: ["9Router"], output: ["Relay đầu ra"], proxy: ["Proxy"], supply: ["Cung cấp proxy"],
     fleet: ["Nhóm provider"], system: ["Hệ thống"], request: ["Yêu cầu"], tunnel: ["Đường ra"], trace: ["Bước của yêu cầu"],
   },
-  breakage: { proxy: ["Proxy hỏng"], errors: ["Lỗi kết nối liên tiếp"], resource: ["Không ghi được vào 9Router"] },
+  breakage: { proxy: ["Proxy hỏng"], errors: ["Lỗi kết nối liên tiếp"], resource: ["Không ghi được vào 9Router"],
+              rate_limit: ["Dịch vụ báo gửi quá nhanh"], auth: ["Dịch vụ từ chối khoá hoặc quyền"] },
   route: { ready: ["Tốt", "ok"], recovering: ["Vừa lỗi", "warn"], half_open: ["Đang thử lại", "warn"], cooldown: ["Đang nghỉ", "warn"] },
   hop: { input: ["Relay đầu vào"], router: ["9Router"], output: ["Relay đầu ra"], tunnel: ["Kết nối qua proxy"] },
   match: { exact: ["Khớp mã", "muted"], inferred: ["Suy đoán", "warn"], none: ["Chưa gắn được", "warn"] },
@@ -68,9 +69,5 @@ export function errorText(code) {
 }
 // Error cell keeps the original code in the tooltip so it can be searched in events.
 export const errorCell = (code) => (code ? { text: errorText(code), tone: "error", title: code } : { text: "\u00a0", title: "" });
-export const topError = (list) => {
-  const first = [...(list || [])].sort((a, b) => b.count - a.count)[0];
-  return first ? { text: errorText(first.code) + " ×" + first.count, tone: "error", title: first.code } : { text: "Không có", tone: "muted" };
-};
 
 export const protocols = [["http", "HTTP"], ["https", "HTTPS"], ["socks4", "SOCKS4"], ["socks5", "SOCKS5"]];

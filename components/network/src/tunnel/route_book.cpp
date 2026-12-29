@@ -1,21 +1,31 @@
 #include "route_book.hpp"
 #include "address.hpp"
+#include <algorithm>
 
 namespace anydrip::tunnel {
-bool RouteBook::allowed(const RouteLease &lease, const std::string &proxy) const {
-    if (std::find(lease.routes.begin(), lease.routes.end(), proxy) == lease.routes.end())
-        return false;
+namespace {
+std::string ownerOf(const RouteLease &lease) { return lease.fleet.empty() ? lease.scope : lease.fleet; }
+} // namespace
+
+bool RouteBook::allowedReserved(const RouteLease &lease, const std::string &proxy) const {
     const auto it = reservations.find(proxy);
     if (it == reservations.end())
         return true;
-    for (const auto &[owner, count] : it->second.exclusive)
-        if (count && owner != lease.scope)
+    const auto owner = ownerOf(lease);
+    for (const auto &[held, count] : it->second.exclusive)
+        if (count && held != owner)
             return false;
     if (lease.exclusive)
-        for (const auto &[owner, count] : it->second.scopes)
-            if (count && owner != lease.scope)
+        for (const auto &[held, count] : it->second.scopes)
+            if (count && held != owner)
                 return false;
     return true;
+}
+
+bool RouteBook::allowed(const RouteLease &lease, const std::string &proxy) const {
+    if (std::find(lease.routes.begin(), lease.routes.end(), proxy) == lease.routes.end())
+        return false;
+    return allowedReserved(lease, proxy);
 }
 
 int RouteBook::load(const std::string &proxy) const {
@@ -25,39 +35,44 @@ int RouteBook::load(const std::string &proxy) const {
 
 std::vector<std::string> RouteBook::ranked(const RouteLease &lease, const std::string &authority,
                                            Tick *skipped) const {
-    std::vector<std::string> result;
+    const Tick t = now();
+    std::vector<std::pair<std::string, double>> scored;
+    scored.reserve(lease.routes.size());
     for (const auto &proxy : lease.routes) {
-        if (!allowed(lease, proxy))
+        if (!allowedReserved(lease, proxy))
             continue;
         const auto it = circuits.find({proxy, authority});
-        if (it != circuits.end() && (it->second.blocked > now() || it->second.halfOpen)) {
+        if (it != circuits.end() && (it->second.blocked > t || it->second.halfOpen)) {
             if (skipped)
                 ++*skipped;
             continue;
         }
-        result.push_back(proxy);
+        const double measured = it == circuits.end() ? 0 : it->second.latencyMs;
+        const double score = (measured == 0 ? cfg.unmeasuredLatencyMs : measured) *
+                             (1.0 + load(proxy) * cfg.loadPenaltyPercent / 100.0);
+        scored.emplace_back(proxy, score);
     }
-    auto score = [&](const std::string &proxy) {
-        const double measured = latency(proxy, authority);
-        return (measured == 0 ? cfg.unmeasuredLatencyMs : measured) *
-               (1.0 + load(proxy) * cfg.loadPenaltyPercent / 100.0);
-    };
-    std::stable_sort(result.begin(), result.end(), [&](const auto &a, const auto &b) {
-        if ((a == lease.preferred) != (b == lease.preferred))
-            return a == lease.preferred;
-        return score(a) < score(b);
+    std::stable_sort(scored.begin(), scored.end(), [&](const auto &a, const auto &b) {
+        if ((a.first == lease.preferred) != (b.first == lease.preferred))
+            return a.first == lease.preferred;
+        return a.second < b.second;
     });
+    std::vector<std::string> result;
+    result.reserve(scored.size());
+    for (auto &[proxy, score] : scored)
+        result.push_back(std::move(proxy));
     return result;
 }
 
 std::optional<RouteClaim> RouteBook::claim(const RouteLease &lease, const std::string &proxy,
                                            const std::string &authority) {
     const Key key{proxy, authority};
+    const Tick t = now();
     // Bound the history without evicting routes that are live or cooling down.
     if (!circuits.contains(key) && circuits.size() >= std::size_t(cfg.routeHistory)) {
         auto oldest = circuits.end();
         for (auto it = circuits.begin(); it != circuits.end(); ++it)
-            if (!it->second.opening && !reservations.contains(it->first.first) && it->second.blocked <= now() &&
+            if (!it->second.opening && !reservations.contains(it->first.first) && it->second.blocked <= t &&
                 (oldest == circuits.end() || it->second.touched < oldest->second.touched))
                 oldest = it;
         if (oldest == circuits.end())
@@ -65,17 +80,26 @@ std::optional<RouteClaim> RouteBook::claim(const RouteLease &lease, const std::s
         circuits.erase(oldest);
     }
     auto &circuit = circuits[key];
-    if (circuit.blocked > now() || circuit.halfOpen || !allowed(lease, proxy))
+    if (circuit.blocked > t || circuit.halfOpen || !allowed(lease, proxy))
         return {};
-    RouteClaim claim{proxy, authority, lease.scope, lease.exclusive, true, true, circuit.failures > 0};
+    RouteClaim claim;
+    claim.proxy = proxy;
+    claim.authority = authority;
+    claim.scope = lease.scope;
+    claim.owner = ownerOf(lease);
+    claim.exclusive = lease.exclusive;
+    claim.reserved = true;
+    claim.opening = true;
+    claim.halfOpen = circuit.failures > 0;
+    claim.circuit = &circuit;
     auto &reservation = reservations[proxy];
     ++reservation.total;
-    ++reservation.scopes[claim.scope];
+    ++reservation.scopes[claim.owner];
     if (claim.exclusive)
-        ++reservation.exclusive[claim.scope];
+        ++reservation.exclusive[claim.owner];
     circuit.halfOpen = claim.halfOpen;
     ++circuit.opening;
-    circuit.touched = now();
+    circuit.touched = t;
     return claim;
 }
 
@@ -84,78 +108,88 @@ void RouteBook::setExclusive(RouteClaim &claim, bool exclusive) {
         return;
     auto &reservation = reservations.at(claim.proxy);
     if (exclusive)
-        ++reservation.exclusive[claim.scope];
-    else if (--reservation.exclusive[claim.scope] == 0)
-        reservation.exclusive.erase(claim.scope);
+        ++reservation.exclusive[claim.owner];
+    else if (--reservation.exclusive[claim.owner] == 0)
+        reservation.exclusive.erase(claim.owner);
     claim.exclusive = exclusive;
 }
 
 void RouteBook::settle(RouteClaim &claim) {
     if (!std::exchange(claim.opening, false))
         return;
-    const auto it = circuits.find({claim.proxy, claim.authority});
-    if (it == circuits.end())
+    auto *circuit = claim.circuit;
+    if (!circuit)
         return;
-    if (it->second.opening > 0)
-        --it->second.opening;
+    if (circuit->opening > 0)
+        --circuit->opening;
     if (std::exchange(claim.halfOpen, false))
-        it->second.halfOpen = false;
+        circuit->halfOpen = false;
 }
 
 void RouteBook::release(RouteClaim &claim) {
     settle(claim);
-    if (!std::exchange(claim.reserved, false))
+    if (!std::exchange(claim.reserved, false)) {
+        claim.circuit = nullptr;
         return;
+    }
     const auto it = reservations.find(claim.proxy);
-    if (it == reservations.end())
-        return;
-    auto &reservation = it->second;
-    if (--reservation.scopes[claim.scope] == 0)
-        reservation.scopes.erase(claim.scope);
-    if (claim.exclusive && --reservation.exclusive[claim.scope] == 0)
-        reservation.exclusive.erase(claim.scope);
-    if (--reservation.total == 0)
-        reservations.erase(it);
+    if (it != reservations.end()) {
+        auto &reservation = it->second;
+        if (--reservation.scopes[claim.owner] == 0)
+            reservation.scopes.erase(claim.owner);
+        if (claim.exclusive && --reservation.exclusive[claim.owner] == 0)
+            reservation.exclusive.erase(claim.owner);
+        if (--reservation.total == 0)
+            reservations.erase(it);
+    }
+    claim.circuit = nullptr;
 }
 
 void RouteBook::ready(const RouteClaim &claim, Tick startedAt, Tick elapsed) {
-    auto &circuit = circuits[{claim.proxy, claim.authority}];
+    auto *circuit = claim.circuit;
+    if (!circuit)
+        return;
     const double weight = cfg.latencyWeightPercent / 100.0;
-    circuit.latencyMs = circuit.latencyMs == 0 ? double(elapsed)
-                                               : circuit.latencyMs * (1 - weight) + double(elapsed) * weight;
+    circuit->latencyMs = circuit->latencyMs == 0 ? double(elapsed)
+                                                 : circuit->latencyMs * (1 - weight) + double(elapsed) * weight;
     // A late success from an older attempt cannot erase newer failure evidence.
-    if (startedAt >= circuit.failedAt) {
-        circuit.failures = 0;
-        circuit.blocked = 0;
+    if (startedAt >= circuit->failedAt) {
+        circuit->failures = 0;
+        circuit->blocked = 0;
     }
-    circuit.touched = now();
-    circuit.lastAt = epoch();
-    ++circuit.connected;
+    circuit->touched = now();
+    circuit->lastAt = epoch();
+    ++circuit->connected;
 }
 
 void RouteBook::failed(RouteClaim &claim, const std::string &error) {
     settle(claim);
-    auto &circuit = circuits[{claim.proxy, claim.authority}];
-    circuit.touched = circuit.failedAt = now();
-    circuit.lastAt = epoch();
-    circuit.lastError = error;
-    ++circuit.errors;
+    auto *circuit = claim.circuit;
+    if (!circuit)
+        return;
+    const Tick t = now();
+    circuit->touched = circuit->failedAt = t;
+    circuit->lastAt = epoch();
+    circuit->lastError = error;
+    ++circuit->errors;
     // Cooldown is per destination: a CONNECT rejection does not prove the proxy is globally dead.
-    ++circuit.failures;
+    ++circuit->failures;
     Tick factor = 1;
-    for (int i = 1; i < circuit.failures && factor < cfg.pauseMaxFactor; ++i)
+    for (int i = 1; i < circuit->failures && factor < cfg.pauseMaxFactor; ++i)
         factor *= 2;
-    circuit.blocked = now() + Tick(cfg.pauseMs) * std::min<Tick>(factor, cfg.pauseMaxFactor);
+    circuit->blocked = t + Tick(cfg.pauseMs) * std::min<Tick>(factor, cfg.pauseMaxFactor);
 }
 
-void RouteBook::selected(const RouteClaim &claim) { ++circuits[{claim.proxy, claim.authority}].picks; }
+void RouteBook::selected(const RouteClaim &claim) {
+    if (claim.circuit)
+        ++claim.circuit->picks;
+}
 
 void RouteBook::traffic(const RouteClaim &claim, Tick up, Tick down) {
-    const auto it = circuits.find({claim.proxy, claim.authority});
-    if (it == circuits.end())
+    if (!claim.circuit)
         return;
-    it->second.bytesUp += up;
-    it->second.bytesDown += down;
+    claim.circuit->bytesUp += up;
+    claim.circuit->bytesDown += down;
 }
 
 Tick RouteBook::blockedUntil(const std::string &proxy, const std::string &authority) const {
@@ -168,22 +202,26 @@ double RouteBook::latency(const std::string &proxy, const std::string &authority
     return it == circuits.end() ? 0 : it->second.latencyMs;
 }
 
-void RouteBook::prune(Tick idleMs) {
+void RouteBook::prune(Tick idleMs, Tick t) {
     std::erase_if(circuits, [&](const auto &row) {
         const auto &circuit = row.second;
-        return !circuit.opening && !reservations.contains(row.first.first) && circuit.blocked <= now() &&
-               now() - circuit.touched >= idleMs;
+        return !circuit.opening && !reservations.contains(row.first.first) && circuit.blocked <= t &&
+               t - circuit.touched >= idleMs;
     });
 }
 
 J RouteBook::rows(std::size_t limit) const {
-    std::vector<const std::pair<const Key, Circuit> *> ordered;
+    std::vector<const std::pair<const Key, RouteCircuit> *> ordered;
+    ordered.reserve(circuits.size());
     for (const auto &row : circuits)
         ordered.push_back(&row);
-    std::stable_sort(ordered.begin(), ordered.end(),
-                     [](auto *a, auto *b) { return a->second.touched > b->second.touched; });
-    if (ordered.size() > limit)
+    auto newer = [](auto *a, auto *b) { return a->second.touched > b->second.touched; };
+    if (ordered.size() > limit) {
+        std::partial_sort(ordered.begin(), ordered.begin() + std::ptrdiff_t(limit), ordered.end(), newer);
         ordered.resize(limit);
+    } else {
+        std::stable_sort(ordered.begin(), ordered.end(), newer);
+    }
     J result = J::array();
     for (const auto *row : ordered) {
         const auto &[key, c] = *row;

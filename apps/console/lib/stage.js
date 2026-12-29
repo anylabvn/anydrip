@@ -3,10 +3,10 @@ import { createTabs } from "./tabs.js";
 import { createConfigView } from "../pages/config.js";
 
 // A monitor page with its settings as a second tab, so each stage carries its own configuration.
-export function createStage({ page, title, area, monitor, tabs, onTitle }) {
+export function createStage({ page, title, area, monitor, onTitle }) {
   let current = "monitor";
   const config = createConfigView({ area, onTitle: (next) => { if (current === "config") onTitle?.(next); } });
-  const nav = createTabs(tabs || [
+  const nav = createTabs([
     { id: "monitor", label: "Giám sát", href: "#" + page },
     { id: "config", label: "Cấu hình", href: "#" + page + "/config" },
   ]);

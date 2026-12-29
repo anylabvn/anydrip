@@ -53,3 +53,29 @@ export function reorder(parent, nodes) {
 export function button(label, onClick, props = {}) {
   return h("button", { type: "button", ...props, onclick: onClick }, label);
 }
+
+// One ResizeObserver for every table and tab bar, so navigating between pages never piles up
+// observers on detached nodes. pruneResizeObservers() drops the ones whose node left the page.
+const resizeHandlers = new Map();
+const resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver((entries) => {
+  for (const entry of entries) {
+    const handler = resizeHandlers.get(entry.target);
+    if (!handler) continue;
+    if (!entry.target.isConnected) { resizeHandlers.delete(entry.target); resizeObserver.unobserve(entry.target); continue; }
+    handler();
+  }
+}) : null;
+export function observeResize(node, handler) {
+  if (!resizeObserver) return () => {};
+  resizeHandlers.set(node, handler);
+  resizeObserver.observe(node);
+  return () => { resizeHandlers.delete(node); resizeObserver.unobserve(node); };
+}
+export function pruneResizeObservers() {
+  if (!resizeObserver) return;
+  for (const node of [...resizeHandlers.keys()]) {
+    if (node.isConnected) continue;
+    resizeHandlers.delete(node);
+    resizeObserver.unobserve(node);
+  }
+}

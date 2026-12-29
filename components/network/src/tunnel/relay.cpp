@@ -38,6 +38,7 @@ void ProxyRelay::State::configure(TunnelConfig next) {
     if (draining || stopped)
         return;
     ++configuration;
+    nextPrune = 0;
     // Revalidate cached permissions now, not only on the next consume.
     for (auto &[key, destination] : destinations) {
         destination.nextRefill = destination.nextValidation = 0;

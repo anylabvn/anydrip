@@ -4,7 +4,8 @@ namespace anydrip {
 namespace {
 constexpr std::array filterColumns{"level", "area", "trace", "fleet", "provider", "proxy"};
 constexpr int defaultPage = 100, largestPage = 1000; // bounds one reply's size
-constexpr std::uint64_t pruneEvery = 64;             // amortises the delete over inserts
+constexpr std::size_t eventBatch = 64;              // events per write transaction
+constexpr std::size_t maxPending = 4096;            // bounds memory while the database is unavailable
 constexpr std::int64_t dayMs = 24LL * 60 * 60 * 1000;
 
 std::string levelOf(const J &entry) {
@@ -21,19 +22,53 @@ void Database::event(J j) {
     std::scoped_lock lock(mutex);
     if (!j.contains("at") || !j["at"].is_number_integer())
         j["at"] = epoch();
-    if (str(j, "level").empty())
+    const auto levelIt = j.find("level");
+    if (levelIt == j.end() || !levelIt->is_string() || levelIt->get_ref<const std::string &>().empty())
         j["level"] = levelOf(j);
-    Statement insert(*this, "INSERT INTO events(at,area,level,trace,fleet,provider,proxy,body) "
-                            "VALUES(?,?,?,nullif(?,''),nullif(?,''),nullif(?,''),nullif(?,''),?)");
-    insert.number(j["at"].get<std::int64_t>()).text(str(j, "area")).text(str(j, "level"));
-    insert.text(str(j, "trace")).text(str(j, "fleet")).text(str(j, "provider"));
-    insert.text(str(j, "proxy", str(j, "endpoint"))).text(dump(j)).row();
-    if (++inserted % pruneEvery == 0)
-        prune();
+    PendingEvent row;
+    row.at = j["at"].get<std::int64_t>();
+    row.body = dump(j);
+    auto take = [&](const char *key, bool *present = nullptr) {
+        const auto it = j.find(key);
+        if (it == j.end() || !it->is_string()) {
+            if (present)
+                *present = false;
+            return std::string();
+        }
+        if (present)
+            *present = true;
+        return std::move(it->get_ref<std::string &>());
+    };
+    row.area = take("area");
+    row.level = take("level");
+    row.trace = take("trace");
+    row.fleet = take("fleet");
+    row.provider = take("provider");
+    bool hasProxy = false;
+    row.proxy = take("proxy", &hasProxy);
+    if (!hasProxy)
+        row.proxy = take("endpoint");
+    if (inTransaction) {
+        insertLocked(row);
+        if (++inserted % pruneEvery == 0)
+            pruneLocked();
+        return;
+    }
+    const bool system = row.area == "system";
+    if (pending.size() >= maxPending) {
+        flushLocked(); // throws while the database is unavailable
+        if (pending.size() >= maxPending)
+            return;
+    }
+    pending.push_back(std::move(row));
+    if (pending.size() >= eventBatch || system)
+        flushLocked();
 }
 
 J Database::events(const J &query) {
     std::scoped_lock lock(mutex);
+    if (!inTransaction)
+        flushLocked();
     require(query.is_object(), "Invalid log query");
     const J filter = query.value("filter", J::object());
     require(filter.is_object(), "Invalid log filter");
@@ -95,10 +130,14 @@ void Database::retention(int rows, int days) {
     require(rows > 0 && days >= 0, "Invalid event retention");
     maxRows = rows;
     maxDays = days;
-    prune();
+    if (inTransaction) {
+        pruneLocked();
+        return;
+    }
+    transaction([&] { pruneLocked(); });
 }
 
-void Database::prune() {
+void Database::pruneLocked() {
     Statement(*this, "DELETE FROM events WHERE id<=(SELECT coalesce(max(id),0) FROM events)-?")
         .number(maxRows)
         .row();

@@ -17,12 +17,16 @@ export const poolStats = (fleets) => {
 // One chip per provider slot, coloured by its state, so the pool size is visible at a glance.
 export function createPoolMap() {
   const root = h("div", { class: "pool-map" });
-  const empty = h("p", { class: "empty" }, "Chưa có nhóm nào.");
+  const empty = h("p", { class: "empty" }, "Chưa có nhóm nào. ", h("a", { href: "#fleets/new" }, "Tạo nhóm"));
   root.append(empty);
+  let signature = "";
   return {
     root,
     update(fleets) {
       const list = fleets || [];
+      const next = JSON.stringify(list.map((fleet) => [fleet.id, fleet.name, fleet.ready, fleet.desired, (fleet.members || []).map((member) => [member.id, member.name, member.state, member.proxy, member.requests, member.failures, member.p95Ms])]));
+      if (next === signature) return;
+      signature = next;
       empty.hidden = list.length > 0;
       const rows = list.map((fleet) => {
         const members = (fleet.members || []).filter((member) => member.state !== "removing");

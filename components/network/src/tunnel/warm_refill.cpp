@@ -57,30 +57,47 @@ void ProxyRelay::State::refillResolved(const std::string &key, std::uint64_t rev
     for (const auto id : revoked)
         closeTunnel(id, "ineligible");
     bool started = false;
-    if (desired(d) > readyCount(key) + pendingCount(key) && standbyCount() < cfg.standbyTotal &&
-        pendingCount(key) < cfg.parallel) {
+    auto counts = countTunnels();
+    auto &entry = counts.byDestination[key];
+    // Fill the whole deficit the target asks for in one resolve, up to the parallel dial limit.
+    while (desired(d) > entry.ready + entry.pending && counts.standby < cfg.standbyTotal &&
+           entry.pending < cfg.parallel) {
         auto candidates = routes.ranked(d.lease, d.authority, nullptr);
-        while (!started && !candidates.empty()) {
+        bool opened = false;
+        std::unordered_map<std::string, int> used;
+        for (const auto &[id, t] : tunnels)
+            if (!t->session && t->destination == key)
+                ++used[t->claim.proxy];
+        while (!opened && !candidates.empty()) {
             // Prefer endpoint diversity among idle paths, then the ranking order.
             auto best = candidates.begin();
             int minimum = -1;
             for (auto proxy = candidates.begin(); proxy != candidates.end(); ++proxy) {
-                int used = 0;
-                for (const auto &[id, t] : tunnels)
-                    used += !t->session && t->destination == key && t->claim.proxy == *proxy;
-                if (minimum < 0 || used < minimum) {
-                    minimum = used;
+                const auto it = used.find(*proxy);
+                const int count = it == used.end() ? 0 : it->second;
+                if (minimum < 0 || count < minimum) {
+                    minimum = count;
                     best = proxy;
                 }
             }
-            started = bool(open(d.lease, *best, d.authority, key, 0, std::min(cfg.connectMs, cfg.budgetMs)));
-            if (started)
+            opened = bool(open(d.lease, *best, d.authority, key, 0, std::min(cfg.connectMs, cfg.budgetMs)));
+            if (opened) {
+                started = true;
                 ++metrics.refilled;
-            else
+                ++entry.pending;
+                ++counts.standby;
+                ++used[*best];
+            } else
                 candidates.erase(best);
         }
+        if (!opened)
+            break;
     }
-    d.nextRefill = now() + (started ? cfg.refillMs : cfg.retryMs);
+    // A target waiting only for its pending dials or the global cap keeps the refill pace;
+    // only a lack of usable routes waits the retry interval.
+    const bool waiting = desired(d) > entry.ready + entry.pending &&
+                         (entry.pending >= cfg.parallel || counts.standby >= cfg.standbyTotal);
+    d.nextRefill = now() + (started || waiting ? cfg.refillMs : cfg.retryMs);
     reconcile();
 }
 
@@ -124,14 +141,29 @@ void ProxyRelay::State::commitWarm(const std::shared_ptr<Tunnel> &t) {
     if (draining || stopped)
         return closeTunnel(t->id, "shutdown");
     const auto d = destinations.find(t->destination);
-    if (d == destinations.end() || !desired(d->second) || standbyCount() > cfg.standbyTotal ||
-        readyCount(t->destination) + pendingCount(t->destination) > desired(d->second))
+    if (d == destinations.end())
+        return closeTunnel(t->id, "above_target");
+    const Tick t0 = now();
+    const int wanted = desired(d->second, t0);
+    const auto before = countTunnels();
+    const auto entry = before.byDestination.find(t->destination);
+    const int readyBefore = entry == before.byDestination.end() ? 0 : entry->second.ready;
+    const int pendingBefore = entry == before.byDestination.end() ? 0 : entry->second.pending;
+    if (!wanted || before.standby > cfg.standbyTotal || readyBefore + pendingBefore > wanted)
         return closeTunnel(t->id, "above_target");
     t->session = 0;
     t->lease.request.clear();
     if (!cleanWarm(t))
         return retireDead(t);
     waitTunnel(t, true, false);
+    if (desired(d->second, now()) > readyBefore + pendingBefore && pendingBefore < cfg.parallel &&
+        before.standby < cfg.standbyTotal) {
+        // The pool is still short after a dial finished: start the next opening now instead of
+        // waiting out the refill pause.
+        d->second.nextRefill = 0;
+        reconcile();
+        return;
+    }
     armController();
 }
 } // namespace anydrip

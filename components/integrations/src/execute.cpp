@@ -34,6 +34,17 @@ std::string execute(const RouterClient &router, const RouterAction &action, cons
     case Kind::DeleteNode:
         router.call("DELETE", "provider-nodes/" + action.id);
         break;
+    case Kind::CreateProxyPool:
+        return createdId(router.call("POST", "proxy-pools", body), "proxyPool");
+    case Kind::UpdateProxyPool:
+        router.call("PUT", "proxy-pools/" + action.id, body);
+        break;
+    case Kind::DeleteProxyPool:
+        router.call("DELETE", "proxy-pools/" + action.id);
+        break;
+    case Kind::UpdateSettings:
+        router.call("PATCH", "settings", body);
+        break;
     }
     return action.id;
 }

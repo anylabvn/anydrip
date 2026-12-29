@@ -1,9 +1,10 @@
 {
   "settings": {
-    "retries": 1,
-    "backoffMs": 40,
-    "mode": "adaptive",
-    "active": 3, "deadlineMs":3000
+    "router.retries": 1,
+    "router.retryDelayMs": 40,
+    "input.streamMode": "adaptive",
+    "input.maxActive": 3,
+    "input.deadlineMs": 3000
   },
   "instances": {
     "a": {

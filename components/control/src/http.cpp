@@ -101,7 +101,7 @@ void Admin::serve(Peer client) {
     }
     if (client->url.starts_with("/bridge/"))
         serveBridge(c, std::move(client));
-    else if (client->method == "GET" && (client->url == "/" || isConsoleAsset(client->url)))
+    else if (client->method == "GET" && (client->url == "/" || client->url == "/index.html" || isConsoleAsset(client->url)))
         serveAsset(c, client);
     else if (client->method == "POST" && client->url == "/control" && header(client->headers, "x-anydrip") == "1")
         control(c, client);

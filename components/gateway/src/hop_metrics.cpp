@@ -3,9 +3,11 @@
 
 namespace anydrip {
 void HopMetrics::record(int status, const std::string &error, const std::string &source, Tick ms,
-                        bool wasCancelled) {
+                        bool wasCancelled, Tick ttfbMs) {
     const auto code = safeError(error);
     latency.record(ms);
+    if (ttfbMs > 0)
+        ttfb.record(ttfbMs);
     if (code.empty() && status >= 200 && status < 400)
         ++ok;
     else
@@ -13,7 +15,7 @@ void HopMetrics::record(int status, const std::string &error, const std::string 
     if (wasCancelled)
         ++cancelled;
     if (status >= 100 && status <= 599)
-        ++statuses[std::to_string(status)];
+        ++statuses[std::size_t(status)];
     if (!code.empty())
         errors.add(code);
     if (source.ends_with("_transport"))

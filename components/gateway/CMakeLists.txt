@@ -2,6 +2,7 @@ add_library(anydrip_gateway STATIC
   src/gateway.cpp
   src/series.cpp
   src/codes.cpp
+  src/opencode.cpp
   src/hop_metrics.cpp
   src/exchange.cpp
   src/limits.cpp

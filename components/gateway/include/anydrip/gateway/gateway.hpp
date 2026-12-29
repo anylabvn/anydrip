@@ -33,7 +33,7 @@ class Gateway {
     // Output side. The returned correlation belongs in the RouteLease of this exchange.
     Correlation forward(Peer client, OutputTarget target, OutputDone done = {});
     void reject(Peer client, const OutputTarget &target, const std::string &reason, int status = 503,
-                Tick retryMs = 0);
+                Tick retryMs = 0, OutputDone done = {});
     void route(const std::string &requestId, const std::string &proxy); // selected raw route
 
     void configure(std::shared_ptr<const Settings>);

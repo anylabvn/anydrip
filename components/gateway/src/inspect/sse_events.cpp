@@ -116,39 +116,59 @@ void Events::inspectChoices(const J &choices) {
 }
 
 void Events::feed(std::string_view v) {
-    for (const char c : v) {
-        if (cr && c == '\n') {
-            cr = false;
-            continue;
-        }
-        cr = c == '\r';
-        if (c != '\n' && !cr) {
-            line += c;
-            if (line.size() + data.size() > limit)
+    std::size_t i = 0;
+    if (cr && !v.empty()) {
+        if (v[0] == '\n')
+            ++i;
+        cr = false;
+    }
+    while (i < v.size() && error.empty()) {
+        const auto nl = v.find_first_of("\r\n", i);
+        if (nl == std::string_view::npos) {
+            if (line.size() + data.size() + (v.size() - i) > limit) {
                 error = "event_too_large";
-        } else {
-            if (first && line.starts_with("\xef\xbb\xbf"))
-                line.erase(0, 3);
-            first = false;
-            if (line.empty()) {
-                dispatch();
-                event.clear();
-                data.clear();
-            } else {
-                const auto pos = line.find(':');
-                const auto name = line.substr(0, pos);
-                auto value = pos == std::string::npos ? std::string() : line.substr(pos + 1);
-                if (value.starts_with(" "))
-                    value.erase(0, 1);
-                if (name == "data")
-                    data += value + "\n";
-                else if (name == "event")
-                    event = value;
+                break;
             }
-            line.clear();
-        }
-        if (!error.empty())
+            line.append(v.substr(i));
             break;
+        }
+        const auto segment = v.substr(i, nl - i);
+        if (line.size() + data.size() + segment.size() > limit) {
+            error = "event_too_large";
+            break;
+        }
+        line.append(segment);
+        const char c = v[nl];
+        i = nl + 1;
+        if (c == '\r') {
+            if (i < v.size()) {
+                if (v[i] == '\n')
+                    ++i;
+            } else {
+                cr = true;
+            }
+        }
+        if (first && line.starts_with("\xef\xbb\xbf"))
+            line.erase(0, 3);
+        first = false;
+        if (line.empty()) {
+            dispatch();
+            event.clear();
+            data.clear();
+        } else {
+            const auto pos = line.find(':');
+            const auto name = std::string_view(line).substr(0, pos);
+            auto value = pos == std::string::npos ? std::string_view() : std::string_view(line).substr(pos + 1);
+            if (value.starts_with(" "))
+                value.remove_prefix(1);
+            if (name == "data") {
+                data.append(value);
+                data.push_back('\n');
+            } else if (name == "event") {
+                event.assign(value);
+            }
+        }
+        line.clear();
     }
     bytes += v.size();
     if (bytes > limit) {

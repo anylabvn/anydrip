@@ -138,6 +138,9 @@ def one_command_provisioning(exe):
             seen = [e for e in t.proxy_of(member).seen if e["path"].endswith("/chat/completions")]
             expect(seen and all(e["headers"]["x-anydrip-client-id"] == member["clientId"] for e in seen),
                    "each identity leaves through its own proxy")
+        traffic = until(lambda: (lambda f: f["traffic"] if f["traffic"]["requests"] >= 5 else None)(t.fleet()), 5)
+        expect(traffic["ok"] >= 5 and traffic["switches"] == 0 and traffic["failovers"] == 0, traffic)
+        expect(all("failovers" in m and "ttfbP95Ms" in m for m in t.fleet()["members"]), "member diagnostics")
         expect(not t.upstream.seen or all(e["headers"].get("x-anydrip-client-id") for e in t.upstream.seen),
                "no upstream call without identity")
 
@@ -187,28 +190,27 @@ def refusals_keep_the_member(exe):
         # With onRefusal=replace, an auth refusal is replaced by a fresh identity and proxy
         # while the rest of the pool is untouched and keeps serving.
         successor = until(lambda: next((m for m in t.fleet()["members"]
-                                        if m["replaces"] == first["id"] and not m.get("standby")), None), 30)
+                                        if m["replaces"] == first["id"] and m["state"] != "standby"), None), 30)
         expect(successor["clientId"] != first["clientId"] and successor["proxy"] != first["proxy"],
                "an auth refusal is replaced with its own identity and proxy")
         now = next(m for m in t.fleet()["members"] if m["id"] == second["id"])
         expect((now["clientId"], now["proxy"]) == (second["clientId"], second["proxy"]),
                "the other member keeps its identity and proxy")
         expect(t.call(fleet)[0] == 200, "the rest of the pool keeps serving")
-        hits = sum(len(p.seen) for p in t.proxies)
+        posts = lambda: sum(1 for p in t.proxies for e in p.seen
+                            if e["method"] == "POST" and e["path"].endswith("/chat/completions"))
+        hits = posts()
         expect(t.call(fleet, {"status": 429, "retryAfter": 120}, member=now)[0] == 429,
                "rate limit passes through")
         expect(t.call(fleet, member=now)[0] == 503, "member waits")
-        expect(sum(len(p.seen) for p in t.proxies) <= hits + 2, "no retry while refused")
-        time.sleep(4)  # several reconcile passes
-        current = t.fleet()
-        row = next(m for m in current["members"] if m["id"] == now["id"])
-        expect(row["reasonCode"] == "rate_limit" and
-               not any(r["oldId"] == row["id"] for r in current["replacements"]),
-               "a rate-limited member waits out its window instead of being replaced")
-        expect(current["reason"]["message"], "the fleet explains why it is not serving")
-        ctl(t.admin, "fleets", action="retry", id=current["id"])
-        t.await_phase("ready", 2)
-        expect(t.call(fleet, member=row)[0] == 200, "retry restores the same identity")
+        expect(posts() <= hits + 1, "no retry while refused")
+        # With onRefusal=replace a 429 is replaced whole at once: the successor has its own
+        # identity and proxy and serves as soon as its own probe proves it.
+        successor = until(lambda: next((m for m in t.fleet()["members"]
+                                        if m["replaces"] == now["id"] and m["state"] == "ready"), None), 30)
+        expect(successor["clientId"] != now["clientId"] and successor["proxy"] != now["proxy"],
+               "a rate-limited member is replaced with its own identity and proxy")
+        expect(t.call(fleet)[0] == 200, "the rest of the pool keeps serving")
     print("auth-replaced-rate-limit-waits", flush=True)
 
 
@@ -233,7 +235,7 @@ def dead_proxy_replaces_member(exe):
         expect(any(m["id"] == keep["id"] and m["proxy"] == keep["proxy"] for m in fleet["members"]),
                "healthy member untouched")
         expect(len(t.rows("providers")) == 1 and len(t.rows("provider-nodes")) == 1, "replacement keeps one provider")
-        checks = [e for e in t.proxy_of(successor).seen if e["path"].endswith("/v1/models")]
+        checks = [e for e in t.proxy_of(successor).seen if e["path"].endswith("/chat/completions")]
         expect(checks and checks[0]["headers"]["x-anydrip-client-id"] == successor["clientId"],
                "successor is tested through its own proxy and identity before the swap")
         expect(t.call(fleet, member=successor)[0] == 200, "successor serves")
@@ -241,6 +243,47 @@ def dead_proxy_replaces_member(exe):
         ctl(t.admin, "proxies", action="block", ids=[keep["proxy"]])
         expect(t.call(fleet, member=keep)[0] == 503, "a blocked proxy is never used")
     print("proxy-loss-replacement-and-block", flush=True)
+
+
+def failover_diagnostics(exe):
+    with lab(exe, 4) as t, t.running():
+        # No warm tunnels: the dead proxy must be dialed and fail inside this exchange.
+        ctl(t.admin, "settings", values={"output.standbyMin": 0, "output.standbyTotal": 0})
+        t.add_proxies(t.proxies[:3])
+        t.save(spec(t.upstream, 2))
+        fleet = t.await_phase("ready", 2)
+        first, second = fleet["members"]
+        dead = t.proxy_of(first)
+        dead.shutdown()
+        dead.server_close()
+        expect(t.call(fleet)[0] == 200, "the second member serves after the first fails")
+        fleet = until(lambda: (lambda f: f if f["traffic"]["failovers"] >= 1 else None)(t.fleet()), 10)
+        traffic = fleet["traffic"]
+        expect(traffic["switches"] >= 1 and traffic["failover"] and traffic["failover"]["count"] >= 1, traffic)
+        row = next((m for m in fleet["members"] if m["id"] == first["id"]), None)
+        expect(row and row["failovers"] >= 1, "the failed member is charged with the switch")
+    print("failover-diagnostics", flush=True)
+
+
+def replacement_without_pulse(exe):
+    """A broken provider is replaced and proven without waiting for the background pulse."""
+    with lab(exe, 4) as t, t.running():
+        t.add_proxies(t.proxies[:3])
+        t.save(spec(t.upstream, 2, recovery={"replaceAfterFailures": 2, "providerPauseSec": 30}))
+        fleet = t.await_phase("ready", 2)
+        victim, peer = fleet["members"]
+        t.upstream.identity_status[victim["clientId"]] = 500
+        ctl(t.admin, "settings", values={"system.backgroundTickMs": 5000, "fleet.reconcileSec": 30})
+        started = time.monotonic()
+        expect(t.call(fleet, {"status": 500}, member=victim)[0] >= 500, "first failure")
+        expect(t.call(fleet, member=peer)[0] == 200, "the peer still serves")
+        expect(t.call(fleet, {"status": 500}, member=victim)[0] >= 500, "second failure")
+        fleet = until(lambda: (lambda f: f if f["replacements"] and f["phase"] == "ready" else None)(t.fleet()), 8)
+        elapsed = time.monotonic() - started
+        expect(elapsed < 3, f"replacement does not wait for the background pulse: {elapsed:.2f}s")
+        successor = next(m for m in fleet["members"] if m["replaces"] == victim["id"])
+        expect(t.call(fleet, member=successor)[0] == 200, "successor serves")
+    print("replacement-without-pulse", flush=True)
 
 
 def reasons_and_input(exe):
@@ -285,6 +328,29 @@ def stored_profiles_become_fleets(exe):
     print("stored-profile-migration", flush=True)
 
 
+def member_load_balancing(exe):
+    """Equally healthy members share traffic; a failing member is blamed and fails over."""
+    with lab(exe, 0) as t, t.running():
+        fleet = t.save(spec(t.upstream, 3, proxy={"mode": "direct"}))
+        fleet = t.await_phase("ready", 3)
+        members = fleet["members"]
+        before = len(t.upstream.seen)
+        codes = [t.call(fleet)[0] for _ in range(12)]
+        expect(codes == [200] * 12, "every call succeeds")
+        counts = {}
+        for row in t.upstream.seen[before:]:
+            ident = row["headers"].get("x-anydrip-client-id", "")
+            counts[ident] = counts.get(ident, 0) + 1
+        expect(len(counts) >= 2 and all(count >= 2 for count in counts.values()), f"traffic is spread: {counts}")
+        t.upstream.identity_status[members[0]["clientId"]] = 503
+        expect(t.call(fleet, member=members[0])[0] == 503, "the failing member answers 503")
+        row = next(m for m in t.fleet()["members"] if m["id"] == members[0]["id"])
+        expect(row["failures"] > 0, f"the failing member is blamed: {row}")
+        codes = [t.call(fleet)[0] for _ in range(8)]
+        expect(codes == [200] * 8, f"the pool avoids the blamed member: {codes}")
+    print("member-load-balancing", flush=True)
+
+
 def manager_hears_about_its_settings(exe):
     with endpoint() as manager, tempfile.TemporaryDirectory() as folder:
         env = environment(ANYDRIP_MANAGER=url(manager))
@@ -302,8 +368,89 @@ def manager_hears_about_its_settings(exe):
     print("settings-reach-the-supervisor", flush=True)
 
 
+def bridge_candidate_cap_cache(exe):
+    """The bridge reads candidatesPerRequest from its cached settings, not a stale copy."""
+    with lab(exe, 4) as t, t.running():
+        ctl(t.admin, "settings", values={"output.standbyMin": 0, "output.standbyTotal": 0,
+                                         "proxy.recheckSec": 0, "proxy.freshSec": 86400,
+                                         "fleet.proxyFailures": 100, "fleet.replaceAfterFailures": 100,
+                                         "fleet.proxyPauseSec": 3600})
+        t.add_proxies(t.proxies[:3])
+        t.save(spec(t.upstream, 2))
+        fleet = t.await_phase("ready", 2)
+        first, _ = fleet["members"]
+        dead = t.proxy_of(first)
+        dead.shutdown()
+        dead.server_close()
+        ctl(t.admin, "settings", values={"output.candidatesPerRequest": 1})
+        codes = [t.call(fleet)[0] for _ in range(4)]
+        expect(503 in codes and 200 in codes, f"cap 1 tries only the selected member: {codes}")
+        ctl(t.admin, "settings", values={"output.candidatesPerRequest": 4})
+        codes = [t.call(fleet)[0] for _ in range(4)]
+        expect(codes == [200] * 4, f"cap 4 fails over to the healthy member: {codes}")
+    print("bridge-candidate-cap-cache", flush=True)
+
+
+def replacement_promotes_on_proof(exe):
+    """A proven successor takes the old member's place without another observe round trip."""
+    with lab(exe, 4) as t, t.running():
+        t.add_proxies(t.proxies[:3])
+        t.save(spec(t.upstream, 2))
+        fleet = t.await_phase("ready", 2)
+        _, lose = fleet["members"]
+        dead = t.proxy_of(lose)
+        dead.shutdown()
+        dead.server_close()
+        t.router.get_delay = 0.35  # every 9Router observe now costs 350 ms
+        t.call(fleet, member=lose)
+        successor = until(lambda: next((m for m in t.fleet()["members"]
+                                        if m["replaces"] == lose["id"]), None), 20)
+        until(lambda: any(e["method"] == "POST" and e["path"].endswith("/chat/completions") and
+                          e["headers"].get("x-anydrip-client-id") == successor["clientId"]
+                          for e in t.upstream.seen), 20)
+        probed_at = time.monotonic()
+        until(lambda: any(r["oldId"] == lose["id"] for r in t.fleet()["replacements"]), 10)
+        promoted_ms = round((time.monotonic() - probed_at) * 1000, 1)
+        expect(promoted_ms < 300,
+               f"a proven successor is promoted without another observe round trip ({promoted_ms} ms)")
+    print("replacement-promotes-on-proof", flush=True)
+
+
+def rate_limit_failover_and_replacement(exe):
+    """A 429 on one member fails over to a healthy peer, replaces the refused member with a fresh
+    identity and proxy, and passes the refusal through verbatim when every member is rate-limited."""
+    with lab(exe, 4) as t, t.running():
+        t.add_proxies(t.proxies[:3])
+        t.save(spec(t.upstream, 2))
+        fleet = t.await_phase("ready", 2)
+        first, second = fleet["members"]
+        t.upstream.identity_status[first["clientId"]] = 429
+        status, body, headers = t.call(fleet)
+        expect(status == 200, f"a 429 on one member fails over to the healthy peer: {status}")
+        traffic = until(lambda: (lambda f: f["traffic"] if f["traffic"]["failovers"] >= 1 else None)(t.fleet()), 5)
+        expect(traffic["failovers"] >= 1, f"the failover is counted: {traffic}")
+        successor = until(lambda: next((m for m in t.fleet()["members"]
+                                        if m["replaces"] == first["id"] and m["state"] == "ready"), None), 30)
+        expect(successor["clientId"] != first["clientId"] and successor["proxy"] != first["proxy"],
+               "the rate-limited member is replaced with its own identity and proxy")
+        replacements = t.fleet()["replacements"]
+        expect(any(r["oldId"] == first["id"] and r["reason"] == "rate_limit" for r in replacements),
+               f"the replacement records the rate-limit reason: {replacements}")
+        expect(t.call(fleet)[0] == 200, "the pool keeps serving after the replacement")
+        for member in t.fleet()["members"]:
+            if member["state"] == "ready":
+                t.upstream.identity_status[member["clientId"]] = 429
+        status, body, headers = t.call(fleet)
+        expect(status == 429, f"all members rate-limited returns 429: {status}")
+        expect(json.loads(body)["error"]["message"] == "lab classified failure", "upstream body passes through")
+        expect(headers.get("Retry-After") == "1", f"Retry-After passes through: {headers}")
+    print("rate-limit-failover-replacement", flush=True)
+
+
 CASES = (manager_hears_about_its_settings, one_command_provisioning, restart_and_partial_failure, refusals_keep_the_member,
-         dead_proxy_replaces_member, reasons_and_input, stored_profiles_become_fleets)
+         dead_proxy_replaces_member, replacement_promotes_on_proof, failover_diagnostics, replacement_without_pulse,
+         reasons_and_input, stored_profiles_become_fleets, member_load_balancing, bridge_candidate_cap_cache,
+         rate_limit_failover_and_replacement)
 
 
 if __name__ == "__main__":

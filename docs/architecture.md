@@ -62,13 +62,55 @@ client -> INPUT RELAY -> 9ROUTER -> OUTPUT RELAY -> proxy -> dịch vụ AI
 2. **9Router** chọn provider theo cấu hình của chính nó rồi gọi lại URL của connection; ứng dụng ghi
    URL đó trỏ về bridge loopback khi tạo connection (`components/control/src/fleet/planner.cpp`).
 3. **Bridge** (`components/control/src/bridge.cpp`) xác thực Basic credential của relay, kiểm tra
-   khóa upstream qua tên biến, chọn proxy còn đủ điều kiện, rồi giao cho output relay.
-4. **Output relay** (`components/gateway/src/output/`) chuyển tiếp đúng một lần qua proxy, stream
-   phản hồi về, không retry, không đổi tuyến, không đổi danh tính.
+   khóa upstream qua tên biến (bỏ qua khi nhóm provider khai báo không cần khóa), chọn proxy còn đủ
+   điều kiện, rồi giao cho output relay. Địa chỉ API trỏ về chính 9Router, relay đầu vào hay bridge
+   của AnyDrip bị từ chối khi lưu nhóm provider (`checkUpstream`), nên một thành viên luôn đi tới dịch
+   vụ AI thật chứ không vòng lại ứng dụng.
+4. **Output relay** (`components/gateway/src/output/`) thử lần lượt các thành viên trong pool cho tới
+   `output.candidatesPerRequest`: lỗi kết nối/đứt stream trước khi có byte tới client, hoặc lời từ chối
+   401/403/429 của một thành viên, được ghi nhận cho thành viên đó rồi thử thành viên kế tiếp; chỉ khi
+   mọi thành viên đều từ chối mới trả nguyên trạng thái, thân và `Retry-After` của lời từ chối cuối cùng
+   về 9Router. Sau khi đã gửi byte đầu cho client thì không phát lại.
 
 Header do client gửi lên và `X-AnyDrip-*` bị loại bỏ trước khi sang 9Router
 (`components/gateway/src/input/attempt.cpp`). Danh tính provider là header ứng dụng do chính ứng dụng
 sinh và gửi ở chặng bridge; nó không giả lập trình duyệt, hệ điều hành hay TLS fingerprint.
+
+### Chịu tải và phục hồi
+
+- **Hàng đợi có ưu tiên** (`components/gateway/src/input/admission.cpp`): khi hàng đợi đầy, yêu cầu có
+  ưu tiên cao hơn (theo `input.clientPriority`) được nhận và yêu cầu ưu tiên thấp nhất đang chờ bị đẩy
+  ra với 503 `overload` (`input.preemptOnFull`). Cùng ưu tiên thì không chen nhau.
+- **Giảm tải** (`input.shedAfterMs`): khi yêu cầu cũ nhất đã chờ đủ lâu, yêu cầu mới không có ưu tiên
+  riêng (mức 0) bị từ chối ngay kèm `Retry-After`, còn yêu cầu ưu tiên cao vẫn được nhận.
+- **Cầu dao** (`components/gateway/src/input/completion.cpp`): sau `router.breakerPauseMs`, chỉ một yêu
+  cầu được gửi làm phép thử (half-open); thất bại thì cầu dao mở lại với thời gian chờ gấp đôi tới
+  `router.breakerMaxPauseMs`, thành công thì đóng và đặt lại mức chờ. Một 429/503 kèm `Retry-After` chỉ
+  giữ cầu dao tới `router.breakerPauseMs` (không giữ theo toàn bộ thời gian upstream báo), để sau khoảng
+  đó yêu cầu được thử lại thay vì bị chặn hàng giờ.
+- **Chia tải thành viên** (`components/control/src/bridge.cpp`): giữa các thành viên cùng mức sức khỏe,
+  thành viên ít yêu cầu đang chạy hơn được chọn trước, rồi tới thành viên nhanh hơn rõ rệt (chậm hơn
+  hai lần cộng 100 ms mới bị xếp sau), rồi tới lượt vòng để yêu cầu tuần tự không dồn hết vào một
+  thành viên. Thành viên lỗi vẫn được xếp sau và được thay trong cùng một lượt nếu thành viên đầu
+  không trả lời.
+
+### Hiệu năng và quan sát
+
+- **Ngân sách bộ nhớ theo chế độ** (`components/gateway/src/input/admission.cpp`): yêu cầu chỉ giữ chỗ
+  cho phần đệm mà chế độ stream thực sự có thể giữ trước khi gửi đầu phản hồi — `passthrough` chỉ giữ
+  thân yêu cầu, `initial` giữ thêm một khung đầu, `adaptive`/`full` giữ tối đa `input.responseBufferKiB`.
+  Khi phản hồi đã gửi, phần giữ chỗ dư được trả lại (`Exchange::commit`), nên stream dài không chiếm
+  cả ngân sách.
+- **Đường nóng**: `TCP_NODELAY` trên kết nối vào, giải phóng kết nối ngay khi đối phương đóng thay vì
+  chờ hết `linger`, đọc `model` ở tầng đầu của JSON thay vì dựng toàn bộ cây, `HopHeaders` so khớp
+  không cấp phát, gộp phản hồi thành một lần gửi, tái dùng bộ đệm của curl loop và bộ nhớ đệm tuyến/
+  khóa của bridge.
+- **Lưu trữ**: sự kiện được gom vào một giao dịch (`Database::event` + `flush()`, tối đa 64 dòng hoặc
+  khi gặp sự kiện `system`), WAL và checkpoint được chỉnh để ghi hàng loạt rẻ hơn; đọc và giao dịch tự
+  đẩy hàng đợi trước khi chạy.
+- **Quan sát**: mỗi chặng có histogram TTFB, thời gian chết, thời gian chờ hàng và thời gian đổi
+  provider; bộ đếm `failovers`, `switches`, `breakerTrips`; series thời gian có thêm các trường tương
+  ứng; console hiển thị chúng ở trang từng chặng và trang nhóm.
 
 ## Nhóm provider là mục tiêu
 
@@ -118,6 +160,13 @@ Chính sách nhận proxy là `proxy.admission`; mặc định chỉ nhận prox
 Proxy người dùng chặn thắng mọi chính sách. Proxy nhập tay được coi là đã cho phép nhưng vẫn phải
 đạt kiểm tra. Một lần kiểm tra đạt là GET trả 204 hoặc nội dung `anydrip-ok`
 (`components/proxy/src/checks.cpp`): đây là hợp đồng với địa chỉ thử, không phải phép đo chất lượng.
+
+Khi bật `proxy.checkProvider`, reconciler đưa dịch vụ AI của nhóm provider không cần khoá đầu tiên
+(`providerProbeFor` trong `components/control/src/fleet/reconciler.cpp`) cho `Supply`: mỗi lần kiểm tra
+là một yêu cầu chat thật qua proxy. Proxy nhận 200 mới vào pool; 429 (hoặc 403 của dịch vụ từ chối
+địa chỉ IP) đưa proxy vào trạng thái `Cooling` tới hết `Retry-After`, nên proxy hết lượt dùng không
+bao giờ được ghép vào provider. Lượt kiểm tra lại của proxy đang dùng cũng đi qua dịch vụ AI, vì vậy
+nên để `proxy.recheckSec` bằng 0 và `proxy.freshSec` dài khi bật chế độ này.
 
 Địa chỉ loopback, private và reserved bị loại khỏi danh sách tải về (`components/proxy/src/endpoint.cpp`).
 Ngoại lệ duy nhất là nguồn `trusted: true` có host là IP loopback, dùng cho bài thử cục bộ.
@@ -184,13 +233,18 @@ gateway — kể cả khi chạy với `--ui`.
 | `architecture` | Không có include vượt ranh giới component (`scripts/check_architecture.py`) |
 | `settings_usage` | Schema và mã đọc khóa khớp nhau (`scripts/check_settings.py`) |
 | `settings`, `storage`, `control`, `unit` | Logic thuần: cấu hình, migration, máy trạng thái, plan |
-| `integration` | Gateway với máy chủ loopback, gồm cả khởi động lại |
+| `integration` | Gateway với máy chủ loopback, gồm cả khởi động lại và tải đồng thời |
 | `providers` | Vòng đời provider và fleet trên 9Router giả lập loopback |
 | `proxy_relay` | CONNECT relay với proxy và TLS cục bộ |
+| `bridge_router` | Bridge và router giả lập: chọn thành viên, đổi provider, khóa upstream |
 
 `tests/integration/managed.py`, `provider_runtime.py` và `fleet_runtime.py` cần bản 9Router thật đã cache
 hoặc trình duyệt, nên không nằm trong `ctest`; README nêu lệnh. Kết quả của chúng là bằng chứng tại thời
 điểm chạy, không phải bảo đảm thường trực, và không chứng minh tương thích với mọi dịch vụ AI.
+
+Ngoài `ctest`: `tests/console/browser_check.py` chạy 216 kiểm tra giao diện trên fixture loopback,
+`tests/lab/harness.py` chạy kịch bản phục hồi (retry, đổi provider, cầu dao), và
+`tests/load/load.mjs` đo thông lượng/độ trễ ở chế độ `input` và `full` trên loopback.
 
 ## Giới hạn đã biết
 
@@ -199,6 +253,7 @@ Các mục dưới đây là hành vi hiện tại, không phải mong muốn:
 - `tests/integration/managed.py` vẫn đi theo đường packaging cũ (`dist/AnyDrip/AnyDrip.exe`); chưa
   được chuyển sang mô hình fleet.
 - Proxy pool `anydrip/N` trong 9Router không còn được đồng bộ; migration báo chúng trong `problems`.
-- p95 theo từng provider luôn là `null` trong `fleets` status (`fleet/status.cpp`): chưa có nguồn đo, nên
-  console không hiển thị số thay thế.
+- Số đo theo provider (`p95Ms`, `ttfbP95Ms`, `failovers`) và `traffic` của nhóm (số lần đổi provider, gửi
+  lại, độ trễ đổi provider, phản hồi đầu) chỉ nằm trong bộ nhớ, tính từ lúc khởi động tiến trình và mất khi
+  khởi động lại (`fleet/traffic.cpp`, `fleet/commands.cpp`).
 - Chưa có đăng nhập nhiều người dùng cho cổng quản trị và chưa có cách ly TLS cho proxy.

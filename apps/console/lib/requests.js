@@ -15,21 +15,28 @@ export function finishedRequests(events) {
   return events.filter((row) => row.trace && row.stage !== "upstream" && finals[row.event])
     .map((row) => ({ ...common(row, row.at - row.totalMs), id: row.trace, state: finals[row.event], error: row.error || null }));
 }
-export function liveRequests(snapshot) {
+function liveRequests(snapshot) {
   return (snapshot?.input?.requests || []).map((row) => ({
     ...common(row, snapshot.at - row.totalMs), id: row.id, state: row.state === "active" && row.committed ? "streaming" : live[row.state] || row.state, error: null,
   }));
 }
 
 // Feeds a page with running requests followed by finished ones; onRows is called after every read of either.
-export function watchRequests(onRows) {
+// onProblem receives the read error (or null once it succeeds) so a page can say finished rows are stale.
+export function watchRequests(onRows, onProblem = null) {
   let finished = [], running = [];
   function publish() {
     const done = new Set(finished.map((row) => row.id));
     onRows(running.filter((row) => !done.has(row.id)).concat(finished));
   }
   const stop = every(READ_MS, async () => {
-    finished = finishedRequests((await api("events", { filter: { area: "request" }, limit: EVENTS })).rows);
+    try {
+      finished = finishedRequests((await api("events", { filter: { area: "request" }, limit: EVENTS })).rows);
+      onProblem?.(null);
+    } catch (error) {
+      onProblem?.(error.offline ? null : error);
+      throw error;
+    }
     publish();
   });
   return { update(snapshot) { running = liveRequests(snapshot); publish(); }, stop };

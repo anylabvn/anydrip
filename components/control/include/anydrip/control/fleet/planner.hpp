@@ -18,6 +18,7 @@ struct PlanInput {
 struct RemotePlan {
     std::vector<RouterAction> actions;
     std::map<std::string, std::pair<std::string, std::string>> observed; // fleet -> node, connection
+    std::map<std::string, std::string> proxyPools; // fleet -> proxy pool for a built-in provider
     std::set<std::string> ready;       // fleet provider node and connection are as wanted
     std::set<std::string> provisioned; // fleet provider is in place and the fleet can serve
     std::set<std::string> removed;     // removing fleets with nothing left in 9Router

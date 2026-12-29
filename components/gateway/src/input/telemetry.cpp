@@ -42,7 +42,8 @@ void InputRelay::recordAttempt(Job &r, const std::string &error, int status) {
         return;
     r.attemptCounted = true;
     const auto elapsed = now() - r.sentAt;
-    toRouter.record(status, error, r.errorSource, elapsed, r.cancelled);
+    r.attemptMs += elapsed;
+    toRouter.record(status, error, r.errorSource, elapsed, r.cancelled, r.ttfb);
     span(r, "router", "attempt", elapsed, error);
 }
 
@@ -56,30 +57,37 @@ J InputRelay::input(Tick t) {
             requests.push_back(row(*r));
     }
     return {{"active", active()}, {"queued", queued()}, {"oldestQueuedMs", oldest}, {"paused", paused},
-            {"draining", draining},
+            {"draining", draining}, {"peakActive", peakActive}, {"peakQueued", peakQueued},
             {"limits", {{"active", cfg.global.active}, {"queue", cfg.queueSize},
                         {"maxPerSecond", cfg.global.rps}, {"maxPerMinute", cfg.global.rpm},
                         {"minGapMs", cfg.global.gapMs}, {"queueWaitMs", cfg.queueWaitMs},
-                        {"deadlineMs", cfg.deadlineMs}, {"memoryBytes", wiring.budget.limit}}},
+                        {"deadlineMs", cfg.deadlineMs}, {"memoryBytes", wiring.budget.limit},
+                        {"preemptOnFull", cfg.preemptOnFull}, {"shedAfterMs", cfg.shedAfterMs}}},
             {"reservedBytes", wiring.budget.reserved}, {"rate", inbound.rate(t)},
             {"totals", {{"received", inbound.received}, {"accepted", inbound.accepted}, {"ok", inbound.ok},
                         {"failed", inbound.failed - inbound.rejected}, {"rejected", inbound.rejected},
                         {"cancelled", inbound.cancelled}, {"retried", inbound.retried}}},
-            {"latency", latencyJson(inbound.latency)}, {"errors", inbound.errors.json()},
+            {"latency", latencyJson(inbound.latency)}, {"ttfb", latencyJson(inbound.ttfb)},
+            {"queueWait", latencyJson(inbound.queueWait)}, {"deadtime", latencyJson(inbound.deadtime)},
+            {"errors", inbound.errors.json()},
             {"rejections", inbound.rejections.json()}, {"requests", std::move(requests)}};
 }
 
 J InputRelay::router(Tick t) {
     J circuits = J::array();
     for (const auto &[scope, w] : windows)
-        if (w.blocked > t)
-            circuits.push_back({{"scope", scope}, {"blockedMs", w.blocked - t}, {"status", w.blockedStatus}});
-    return {{"active", active()}, {"limit", cfg.global.active}, {"rate", toRouter.rate(t)},
+        if (w.blocked > t || w.probing)
+            circuits.push_back({{"scope", scope}, {"blockedMs", std::max<Tick>(0, w.blocked - t)},
+                                {"status", w.blockedStatus}, {"opens", w.opens}, {"probing", w.probing}});
+    return {{"active", active()}, {"limit", cfg.global.active}, {"peakActive", peakActive},
+            {"rate", toRouter.rate(t)},
             {"totals", {{"attempts", toRouter.attempts}, {"ok", toRouter.ok}, {"failed", toRouter.failed},
                         {"cancelled", toRouter.cancelled}, {"retried", toRouter.retried},
+                        {"breakerTrips", toRouter.breakerTrips},
                         {"transportErrors", toRouter.transportErrors},
                         {"responseErrors", toRouter.responseErrors}}},
-            {"latency", latencyJson(toRouter.latency)}, {"errors", toRouter.errors.json()},
+            {"latency", latencyJson(toRouter.latency)}, {"ttfb", latencyJson(toRouter.ttfb)},
+            {"deadtime", latencyJson(toRouter.deadtime)}, {"errors", toRouter.errors.json()},
             {"circuits", std::move(circuits)}};
 }
 } // namespace anydrip

@@ -31,9 +31,13 @@ std::string trim(std::string s) {
 
 std::string uid() {
     thread_local std::mt19937_64 gen(std::random_device{}());
-    std::ostringstream out;
-    out << std::hex << gen() << gen();
-    return out.str();
+    char buffer[32];
+    auto write = [&](char *out, std::uint64_t value) {
+        return std::to_chars(out, out + 16, value, 16).ptr;
+    };
+    char *end = write(buffer, gen());
+    end = write(end, gen());
+    return std::string(buffer, std::size_t(end - buffer));
 }
 
 std::string str(const J &j, std::string k, std::string def) {
@@ -69,32 +73,57 @@ std::string tag(std::string s, std::string def) {
     return label(s) ? s : def;
 }
 
-std::string header(const Headers &h, std::string key) {
-    for (auto &[k, v] : h)
-        if (lower(k) == key)
+namespace {
+constexpr std::string_view hopNames[] = {
+    "connection",        "proxy-connection", "keep-alive",          "transfer-encoding",
+    "te",                "trailer",          "upgrade",             "proxy-authenticate",
+    "proxy-authorization", "content-length", "host",                "expect"};
+} // namespace
+
+bool equalsLower(std::string_view text, std::string_view lowerName) {
+    return text.size() == lowerName.size() &&
+           std::equal(text.begin(), text.end(), lowerName.begin(), [](unsigned char a, unsigned char b) {
+               return std::tolower(a) == b;
+           });
+}
+
+bool startsWithLower(std::string_view text, std::string_view lowerPrefix) {
+    return text.size() >= lowerPrefix.size() &&
+           std::equal(lowerPrefix.begin(), lowerPrefix.end(), text.begin(), [](unsigned char a, unsigned char b) {
+               return std::tolower(b) == a;
+           });
+}
+
+std::string header(const Headers &h, std::string_view key) {
+    for (const auto &[k, v] : h)
+        if (equalsLower(k, key))
             return v;
     return "";
 }
 
-std::set<std::string> hop(const Headers &h) {
-    std::set<std::string> result = {"connection",
-                                    "proxy-connection",
-                                    "keep-alive",
-                                    "transfer-encoding",
-                                    "te",
-                                    "trailer",
-                                    "upgrade",
-                                    "proxy-authenticate",
-                                    "proxy-authorization",
-                                    "content-length",
-                                    "host",
-                                    "expect"};
+bool HopHeaders::contains(std::string_view name) const {
+    for (const auto fixed : hopNames)
+        if (equalsLower(name, fixed))
+            return true;
+    for (const auto &token : extra)
+        if (equalsLower(name, token))
+            return true;
+    return false;
+}
+
+void HopHeaders::insert(std::string name) { extra.push_back(std::move(name)); }
+
+HopHeaders hop(const Headers &h) {
+    HopHeaders result;
     for (auto &[k, v] : h)
-        if (lower(k) == "connection") {
+        if (equalsLower(k, "connection")) {
             std::istringstream in(lower(v));
             std::string s;
-            while (getline(in, s, ','))
-                result.insert(trim(s));
+            while (getline(in, s, ',')) {
+                auto token = trim(s);
+                if (!token.empty())
+                    result.extra.push_back(std::move(token));
+            }
         }
     return result;
 }

@@ -10,6 +10,9 @@ struct RouteLease {
     std::string scope, generation, request, preferred, denied;
     std::vector<std::string> routes;
     bool exclusive = false, rotate = true;
+    // A member-scoped exclusive lease owns its proxy: warm tunnels of another scope on it are
+    // stale (a retired member's standby) and must not hold the proxy's reservation.
+    bool preemptWarm = false;
     std::string trace, fleet, provider; // correlation only; copied into events and spans
 };
 using LeaseReady = std::function<void(RouteLease)>;

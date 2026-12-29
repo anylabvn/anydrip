@@ -37,6 +37,23 @@ RouterSnapshot observe(const RouterClient &router) {
     RouterSnapshot seen;
     seen.nodes = list("provider-nodes", "nodes");
     seen.connections = list("providers", "connections");
+    // Proxy pools and provider strategies are optional: older 9Router builds lack them.
+    try {
+        J pools = router.call("GET", "proxy-pools");
+        if (pools.contains("proxyPools") && pools["proxyPools"].is_array())
+            seen.proxyPools = std::move(pools["proxyPools"]);
+    } catch (const RouterError &error) {
+        if (error.status != 404)
+            throw;
+    }
+    try {
+        J settings = router.call("GET", "settings");
+        if (settings.is_object())
+            seen.settings = std::move(settings);
+    } catch (const RouterError &error) {
+        if (error.status != 404)
+            throw;
+    }
     return seen;
 }
 } // namespace anydrip

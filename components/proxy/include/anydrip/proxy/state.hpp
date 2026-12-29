@@ -23,11 +23,14 @@ struct ProxyRecord {
     std::vector<std::string> sources;
     bool allowed = false, blocked = false, quarantined = false, due = false;
     Tick checkedAt = 0, verifiedAt = 0, cooldownUntil = 0, addedAt = 0;
-    int failures = 0, wins = 0, trafficFailures = 0, passed = 0, total = 0, ms = 0;
+    int failures = 0, wins = 0, trafficFailures = 0, passed = 0, total = 0, ms = 0, avgMs = 0;
     std::string error;
 
     int quality() const { return total ? 100 * passed / total : 0; }
-    std::string protocol() const { return url.substr(0, url.find(':')); }
+    // Smoothed probe latency: one lucky fast probe must not outrank a steady proxy.
+    int latency() const { return avgMs > 0 ? avgMs : ms; }
+    std::string_view protocolView() const { return std::string_view(url).substr(0, url.find(':')); }
+    std::string protocol() const { return std::string(protocolView()); }
     J json() const;
     // Accepts the current shape and the previous trusted/approved/status shape.
     static ProxyRecord from(std::string url, const J &stored);
@@ -35,7 +38,8 @@ struct ProxyRecord {
 
 struct ProxyPolicy {
     Admission admission = Admission::TrustedSources;
-    std::set<std::string> trustedSources, protocols;
+    std::set<std::string> trustedSources;
+    std::set<std::string, std::less<>> protocols; // transparent: classify looks up a string_view
     Tick freshMs = 0;
     int quarantineAfter = 1, recoveryWins = 1;
 };
@@ -45,11 +49,13 @@ struct ProxyCheck {
     bool refused = false; // the probe service refused us: no evidence about the proxy
     std::string error;
     int ms = 0;
+    bool rateLimited = false; // the provider refused this exit IP (429): cool it for the wait
+    Tick cooldownMs = 0;
 };
 
 struct ProxyVerdict {
     ProxyState state;
-    std::string reason; // Vietnamese, one sentence
+    const char *reason; // Vietnamese, one sentence; a literal, never allocated per record
 };
 
 bool admitted(const ProxyRecord &record, const ProxyPolicy &policy);

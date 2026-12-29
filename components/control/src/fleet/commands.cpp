@@ -1,4 +1,5 @@
 #include "anydrip/control/reconciler.hpp"
+#include "anydrip/network/telemetry.hpp"
 
 namespace anydrip {
 namespace {
@@ -18,6 +19,7 @@ void Reconciler::changedByUser(FleetState &state) {
     ++state.revision;
     syncMembers(state);
     persist(state);
+    readyFleets.clear(); // the next observe decides which resources are in sync again
     backoff = nextRemote = 0;
     chained = 0;
     localDue = remoteDue = true;
@@ -50,12 +52,15 @@ J Reconciler::save(const J &body) {
         if (!state.removing)
             others.push_back(&state.fleet);
     checkAgainst(fleet, others);
+    checkUpstream(fleet, config.routerUrl, bridgeBase, config.inputUrl);
     auto &state = fleets[fleet.id];
     if (state.credential.empty())
         state.credential = newRelayCredential();
     const Fleet &old = state.fleet;
-    if (std::tie(old.kind, old.baseUrl, old.keyEnv, old.clientHeader, old.machineHeader) !=
-        std::tie(fleet.kind, fleet.baseUrl, fleet.keyEnv, fleet.clientHeader, fleet.machineHeader))
+    if (std::tie(old.kind, old.baseUrl, old.keyEnv, old.clientHeader, old.machineHeader, old.proxyMode,
+                 old.userAgent) !=
+        std::tie(fleet.kind, fleet.baseUrl, fleet.keyEnv, fleet.clientHeader, fleet.machineHeader, fleet.proxyMode,
+                 fleet.userAgent))
         for (auto &member : state.members) {
             member.verified = false;
             verifyAfter.erase(member.id); // prove the new destination right away
@@ -89,8 +94,11 @@ J Reconciler::retry(const std::string &id) {
     for (auto &member : state.members) {
         retryHealth(member.health);
         member.failure.clear();
+        member.avoid.clear();
+        member.verified = false; // prove the member again with a real call before it serves
         writeErrors.erase(member.id);
         verifyAfter.erase(member.id);
+        probesInFlight.erase(member.id);
     }
     writeErrors.erase(id);
     verifyAfter.erase(id);
@@ -107,12 +115,15 @@ void Reconciler::adopt(FleetState state) {
     syncMembers(state);
     persist(state);
     fleets[state.fleet.id] = std::move(state);
+    memberKeys.clear();
+    fleetAuthorities.clear();
+    rebuildMemberIndex();
 }
 
 StatusFacts Reconciler::facts(const FleetState &state) const {
     StatusFacts f;
     for (const auto &member : state.members) {
-        if (!env(memberKeyEnv(state.fleet, member.index).c_str()).empty())
+        if (state.fleet.noAuth() || !key(member.id).empty())
             f.keyPresent.insert(member.id);
     }
     f.routable = routable;
@@ -132,14 +143,26 @@ StatusFacts Reconciler::facts(const FleetState &state) const {
 
 J Reconciler::status(const FleetState &state) const {
     J result = fleetStatus(state, facts(state), epoch());
-    for (auto &member : result["members"]) {
-        const auto samples = latencies.find(str(member, "id"));
-        if (samples == latencies.end() || samples->second.empty())
-            continue;
-        std::vector<Tick> sorted(samples->second.begin(), samples->second.end());
+    auto p95 = [](const std::deque<Tick> &samples) {
+        std::vector<Tick> sorted(samples.begin(), samples.end());
         std::sort(sorted.begin(), sorted.end());
-        member["p95Ms"] = sorted[(sorted.size() * 95 - 1) / 100];
+        return sorted[(sorted.size() * 95 - 1) / 100];
+    };
+    for (auto &member : result["members"]) {
+        const auto id = str(member, "id");
+        if (const auto samples = latencies.find(id); samples != latencies.end() && !samples->second.empty())
+            member["p95Ms"] = p95(samples->second);
+        if (const auto found = memberFailovers.find(id); found != memberFailovers.end())
+            member["failovers"] = found->second;
+        if (const auto samples = ttfbSamples.find(id); samples != ttfbSamples.end() && !samples->second.empty())
+            member["ttfbP95Ms"] = p95(samples->second);
     }
+    const auto found = traffic.find(state.fleet.id);
+    const FleetTraffic empty;
+    const auto &t = found == traffic.end() ? empty : found->second;
+    result["traffic"] = {{"requests", t.requests}, {"ok", t.ok}, {"failed", t.failed},
+                         {"failovers", t.failovers}, {"switches", t.switches},
+                         {"failover", latencyJson(t.failover)}, {"ttfb", latencyJson(t.ttfb)}};
     return result;
 }
 
@@ -148,7 +171,8 @@ J Reconciler::summaries() const {
     for (const auto &[_, state] : fleets) {
         const J full = status(state);
         J row = J::object();
-        for (auto key : {"id", "name", "enabled", "phase", "ready", "desired", "reason", "nextAttemptAt"})
+        for (auto key : {"id", "name", "enabled", "phase", "ready", "desired", "reason", "nextAttemptAt",
+                         "traffic"})
             row[key] = full[key];
         rows.push_back(std::move(row));
     }

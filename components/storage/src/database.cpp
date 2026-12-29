@@ -5,6 +5,9 @@ namespace {
 // Raise when the tables change, and add the matching step in migrate().
 constexpr int schemaVersion = 1;
 constexpr int busyTimeoutMs = 2000; // another process briefly holding the file
+constexpr Tick flushBackoffMs = 5000; // after a failed flush, retry no sooner than this
+constexpr auto insertEventSql = "INSERT INTO events(at,area,level,trace,fleet,provider,proxy,body) "
+                                "VALUES(?,?,?,nullif(?,''),nullif(?,''),nullif(?,''),nullif(?,''),?)";
 } // namespace
 
 Database::Database(const std::string &path) {
@@ -15,7 +18,8 @@ Database::Database(const std::string &path) {
     }
     try {
         sqlite3_busy_timeout(db, busyTimeoutMs);
-        sql("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+        sql("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;"
+            "PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=8388608;");
         migrate();
     } catch (...) {
         for (auto &[_, statement] : prepared)
@@ -26,6 +30,11 @@ Database::Database(const std::string &path) {
 }
 
 Database::~Database() {
+    try {
+        std::scoped_lock lock(mutex);
+        flushLocked();
+    } catch (...) {
+    }
     for (auto &[_, statement] : prepared)
         sqlite3_finalize(statement);
     sqlite3_close(db);
@@ -67,21 +76,75 @@ void Database::migrate() {
     });
 }
 
+void Database::exec(const char *query) {
+    require(sqlite3_exec(db, query, nullptr, nullptr, nullptr) == SQLITE_OK, "State write failed");
+}
+
 void Database::sql(const char *query) {
     std::scoped_lock lock(mutex);
-    require(sqlite3_exec(db, query, nullptr, nullptr, nullptr) == SQLITE_OK, "State write failed");
+    if (!inTransaction)
+        flushLocked();
+    exec(query);
 }
 
 void Database::transaction(const std::function<void()> &work) {
     std::scoped_lock lock(mutex);
-    sql("BEGIN IMMEDIATE");
+    require(!inTransaction, "State error");
+    flushLocked();
+    exec("BEGIN IMMEDIATE");
+    inTransaction = true;
     try {
         work();
-        sql("COMMIT");
+        exec("COMMIT");
+        inTransaction = false;
     } catch (...) {
         sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        inTransaction = false;
         throw;
     }
+}
+
+void Database::flush() {
+    std::scoped_lock lock(mutex);
+    flushLocked();
+}
+
+void Database::flushLocked() {
+    if (pending.empty() || now() < retryAt)
+        return;
+    try {
+        exec("BEGIN IMMEDIATE");
+    } catch (...) {
+        retryAt = now() + flushBackoffMs;
+        throw;
+    }
+    const auto before = inserted;
+    try {
+        Statement insert(*this, insertEventSql);
+        for (const auto &row : pending) {
+            insert.reset();
+            insert.number(row.at).text(row.area).text(row.level);
+            insert.text(row.trace).text(row.fleet).text(row.provider).text(row.proxy).text(row.body).row();
+            ++inserted;
+        }
+        if (inserted / pruneEvery != before / pruneEvery)
+            pruneLocked();
+        exec("COMMIT");
+        pending.clear();
+        retryAt = 0;
+    } catch (...) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        inserted = before;
+        pending.clear();
+        retryAt = now() + flushBackoffMs;
+        throw;
+    }
+}
+
+void Database::insertLocked(const PendingEvent &row) {
+    Statement insert(*this, insertEventSql);
+    insert.number(row.at).text(row.area).text(row.level);
+    insert.text(row.trace).text(row.fleet).text(row.provider).text(row.proxy).text(row.body).row();
 }
 
 void Database::put(std::string k, const J &v) {
@@ -96,12 +159,16 @@ void Database::erase(std::string k) {
 
 J Database::get(std::string k, J def) {
     std::scoped_lock lock(mutex);
+    if (!inTransaction)
+        flushLocked();
     Statement query(*this, "SELECT v FROM data WHERE k=?");
     return query.text(k).row() ? J::parse(query.column(0)) : def;
 }
 
 J Database::all(std::string prefix) {
     std::scoped_lock lock(mutex);
+    if (!inTransaction)
+        flushLocked();
     Statement query(*this, "SELECT k,v FROM data WHERE k GLOB ?");
     query.text(prefix + "*");
     J result = J::object();

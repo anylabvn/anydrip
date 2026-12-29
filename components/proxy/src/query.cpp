@@ -11,26 +11,80 @@ J Supply::list(const J &query) const {
     const auto filter = query.contains("filter") && query["filter"].is_object() ? query["filter"] : J::object();
     const auto state = str(filter, "state"), protocol = str(filter, "protocol"), source = str(filter, "source"),
                text = lower(str(filter, "text"));
-    const auto rules = policy();
+    const auto &rules = policy();
     const auto at = epoch();
-    std::vector<J> rows;
+    struct Row {
+        const ProxyRecord *record;
+        ProxyState state;
+        const char *reason;
+        std::string_view url, protocol, stateText;
+        bool hasMetrics;
+        Tick checkedAt, verifiedAt;
+        int failures;
+    };
+    std::vector<Row> rows;
+    rows.reserve(records.size());
     for (const auto &[url, record] : records) {
         const auto verdict = classify(record, rules, at);
         const auto &names = record.sources;
         if ((!state.empty() && state != stateName(verdict.state)) ||
-            (!protocol.empty() && protocol != record.protocol()) ||
+            (!protocol.empty() && protocol != record.protocolView()) ||
             (!source.empty() && std::find(names.begin(), names.end(), source) == names.end()) ||
             (!text.empty() && url.find(text) == std::string::npos))
             continue;
-        rows.push_back({{"id", url},
-                        {"url", url},
-                        {"protocol", record.protocol()},
-                        {"state", stateName(verdict.state)},
-                        {"reason", verdict.reason},
+        rows.push_back({&record, verdict.state, verdict.reason, record.url, record.protocolView(),
+                        stateName(verdict.state), record.total > 0, record.checkedAt, record.verifiedAt,
+                        record.failures});
+    }
+    std::string key = str(query, "sort", "url");
+    const bool descending = key.starts_with('-');
+    if (descending)
+        key.erase(0, 1);
+    static const std::set<std::string> sortable = {"url", "protocol", "state", "ms", "quality",
+                                                   "checkedAt", "verifiedAt", "failures"};
+    require(sortable.contains(key), "Không sắp xếp được theo cột này.");
+    auto less = [&](const Row &a, const Row &b) {
+        if (key == "url")
+            return a.url < b.url;
+        if (key == "protocol")
+            return a.protocol < b.protocol;
+        if (key == "state")
+            return a.stateText < b.stateText;
+        if (key == "ms" || key == "quality") {
+            if (a.hasMetrics != b.hasMetrics)
+                return !a.hasMetrics;
+            if (!a.hasMetrics)
+                return false;
+            const int av = key == "ms" ? a.record->ms : a.record->quality();
+            const int bv = key == "ms" ? b.record->ms : b.record->quality();
+            return av < bv;
+        }
+        if (key == "checkedAt")
+            return a.checkedAt < b.checkedAt;
+        if (key == "verifiedAt")
+            return a.verifiedAt < b.verifiedAt;
+        return a.failures < b.failures;
+    };
+    std::stable_sort(rows.begin(), rows.end(), [&](const Row &a, const Row &b) {
+        return descending ? less(b, a) : less(a, b);
+    });
+    const int total = int(rows.size());
+    const int offset = std::clamp(query.value("offset", 0), 0, total);
+    const int limit = std::clamp(query.value("limit", defaultPage), 1, largestPage);
+    J page = J::array();
+    for (int i = offset; i < total && i < offset + limit; ++i) {
+        const auto &row = rows[i];
+        const auto &record = *row.record;
+        const auto &names = record.sources;
+        page.push_back({{"id", record.url},
+                        {"url", record.url},
+                        {"protocol", std::string(row.protocol)},
+                        {"state", row.stateText},
+                        {"reason", row.reason},
                         {"sources", names},
                         {"allowed", record.allowed},
                         {"blocked", record.blocked},
-                        {"checking", checking.contains(url)},
+                        {"checking", checking.contains(record.url)},
                         {"ms", record.total ? J(record.ms) : J(nullptr)},
                         {"quality", record.total ? J(record.quality()) : J(nullptr)},
                         {"checks", record.total},
@@ -40,22 +94,6 @@ J Supply::list(const J &query) const {
                         {"cooldownUntil", record.cooldownUntil},
                         {"error", record.error}});
     }
-    std::string key = str(query, "sort", "url");
-    const bool descending = key.starts_with('-');
-    if (descending)
-        key.erase(0, 1);
-    static const std::set<std::string> sortable = {"url", "protocol", "state", "ms", "quality",
-                                                   "checkedAt", "verifiedAt", "failures"};
-    require(sortable.contains(key), "Không sắp xếp được theo cột này.");
-    std::stable_sort(rows.begin(), rows.end(), [&](const J &a, const J &b) {
-        return descending ? b.at(key) < a.at(key) : a.at(key) < b.at(key);
-    });
-    const int total = int(rows.size());
-    const int offset = std::clamp(query.value("offset", 0), 0, total);
-    const int limit = std::clamp(query.value("limit", defaultPage), 1, largestPage);
-    J page = J::array();
-    for (int i = offset; i < total && i < offset + limit; ++i)
-        page.push_back(std::move(rows[i]));
     return {{"rows", page}, {"total", total}};
 }
 
@@ -73,6 +111,8 @@ int Supply::add(const std::string &text) {
         persist(it->second);
     }
     searchNow();
+    invalidate();
+    checkDue();
     hooks.log("supply", "proxy_added", {{"count", count}, {"level", "info"}});
     hooks.changed();
     return count;
@@ -85,8 +125,7 @@ int Supply::apply(const std::string &action, const J &ids) {
     for (const auto &id : ids)
         require(id.is_string() && records.contains(id.get<std::string>()), "Proxy không còn trong danh sách.");
     require(action != "check" || probeConfigured(), "Chưa đặt địa chỉ kiểm tra proxy.");
-    db.sql("BEGIN IMMEDIATE");
-    try {
+    db.transaction([&] {
         for (const auto &id : ids) {
             const auto url = id.get<std::string>();
             auto it = records.find(url);
@@ -106,12 +145,10 @@ int Supply::apply(const std::string &action, const J &ids) {
                 record.due = true;
             persist(record);
         }
-        db.sql("COMMIT");
-        searchNow();
-    } catch (...) {
-        db.sql("ROLLBACK");
-        throw;
-    }
+    });
+    searchNow();
+    invalidate();
+    checkDue();
     hooks.log("supply", "proxy_" + action, {{"count", ids.size()}, {"level", "info"}});
     hooks.changed();
     return int(ids.size());

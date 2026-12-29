@@ -27,6 +27,9 @@ ControlContext::ControlContext(Database &store, Options options, asio::io_contex
                                SettingsPtr initial)
     : db(store), opt(std::move(options)), io(context), gateway(relayed), settings(std::move(initial)),
       relaySecret(relayCredential(store)) {
+    candidatesPerRequest = settings->integer("output.candidatesPerRequest");
+    providerCallTimeoutSec = settings->integer("router.providerCallTimeoutSec");
+    probeTimeoutSec = settings->integer("fleet.probeTimeoutSec");
     auto poster = [this](std::function<void()> job) { post(std::move(job)); };
     auto logger = [this](std::string area, std::string event, J meta) { log(area, event, std::move(meta)); };
     supply = std::make_unique<Supply>(db, opt.sources, SupplyHooks{poster, logger, [this] {
@@ -37,9 +40,11 @@ ControlContext::ControlContext(Database &store, Options options, asio::io_contex
     reconciler = std::make_unique<Reconciler>(db, *supply, "http://127.0.0.1:" + std::to_string(opt.admin) + "/bridge",
                                               ReconcilerHooks{poster, logger,
                                                               [this](std::string fleet, std::string member,
-                                                                     std::string header) {
-                                                                  probeMember(*this, std::move(fleet),
-                                                                              std::move(member), std::move(header));
+                                                                     std::string header, std::string kind,
+                                                                     std::string model) {
+                                                                  probeMember(*this, std::move(fleet), std::move(member),
+                                                                              std::move(header), std::move(kind),
+                                                                              std::move(model));
                                                               },
                                                               [this](std::function<void(bool)> done) {
                                                                   checkAddress(*this, std::move(done));
@@ -73,6 +78,9 @@ void ControlContext::log(const std::string &area, const std::string &event, J me
 void ControlContext::applySettings(SettingsPtr next) {
     saveSettings(db, *next);
     settings = next; // the control thread owns it; the IO thread only reads it from a control job
+    candidatesPerRequest = next->integer("output.candidatesPerRequest");
+    providerCallTimeoutSec = next->integer("router.providerCallTimeoutSec");
+    probeTimeoutSec = next->integer("fleet.probeTimeoutSec");
     supply->configure(SupplyConfig::from(*next, opt.probe));
     reconciler->configure(ReconcilerConfig::from(*next, opt.router));
     watch->configure(*next);
@@ -139,6 +147,7 @@ void Admin::pulse() {
     c.usableProxies->store(c.supply->usableCount());
     const auto at = now();
     std::erase_if(c.leases, [&](const auto &lease) { return lease.second.expires <= at; });
+    c.db.flush(); // buffered events reach the file even when no new event arrives
 }
 
 void Admin::tunnel(Peer client, std::string tail) {
@@ -172,6 +181,8 @@ void Admin::join() {
         return;
     c.views.stop();
     c.views.join();
+    c.probes.stop();
+    c.probes.join();
     c.control.join();
     c.reconciler->stop();
     c.supply->stop();

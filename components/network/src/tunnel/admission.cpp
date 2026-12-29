@@ -58,6 +58,7 @@ void ProxyRelay::State::serve(Peer peer, std::string tail) {
     std::copy(tail.begin(), tail.end(), s->up.begin());
     s->upSize = tail.size();
     sessions.emplace(s->id, s);
+    metrics.peakSessions = std::max(metrics.peakSessions, Tick(sessions.size()));
     peer->cancel = [weak = weak_from_this(), id = s->id] {
         if (auto self = weak.lock())
             self->finishSession(id, "client_cancelled");

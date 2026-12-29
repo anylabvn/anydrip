@@ -35,6 +35,7 @@ void OutputRelay::beginShutdown() {
 
 void OutputRelay::complete(const Ref &r, CURLcode result) {
     r->pending = false;
+    r->firstByte.cancel();
     auto error = r->error.empty() ? netError(result) : r->error;
     const bool responseFailure = !r->error.empty() && !r->error.starts_with("http_");
     r->errorSource = r->error == "buffer_limit"               ? "gateway"
@@ -43,7 +44,8 @@ void OutputRelay::complete(const Ref &r, CURLcode result) {
                                                               : "provider_response";
     // Read curl's evidence before the handle is released.
     long connectStatus = 0;
-    curl_easy_getinfo(r->easy, CURLINFO_HTTP_CONNECTCODE, &connectStatus);
+    if (r->easy)
+        curl_easy_getinfo(r->easy, CURLINFO_HTTP_CONNECTCODE, &connectStatus);
     const auto &candidate = r->candidate();
     const bool shielded = !candidate.transportProxy.empty();
     const bool unreachable = result == CURLE_COULDNT_RESOLVE_PROXY || result == CURLE_PROXY ||
@@ -51,14 +53,15 @@ void OutputRelay::complete(const Ref &r, CURLcode result) {
     // The loopback relay picks among raw routes and tracks their failures itself, so the initially
     // selected proxy is only blamed when this call talked to it directly.
     r->proxyFailure = !shielded && !candidate.proxy.empty() && (unreachable || connectStatus == 407);
-    const bool shieldUnavailable = shielded && !r->established && (connectStatus >= 400 || unreachable);
+    const bool shieldUnavailable = shielded && !r->established &&
+                                   ((connectStatus != 0 && connectStatus != 200) || unreachable);
     if (shieldUnavailable)
         r->errorSource = "proxy_transport";
     if (!shieldUnavailable && !responseFailure)
         if (const auto transport = netError(result); !transport.empty())
             error = transport;
     if (const auto wait = retryAfter(header(r->response, "retry-after")); wait > 0)
-        r->retryAfterMs = std::min<Tick>(Tick(cfg.retryAfterMaxSec) * 1000, std::max(r->retryAfterMs, wait));
+        r->retryAfterMs = std::min<Tick>(Tick(cfg.retryAfterMaxSec) * 1000, wait);
     const auto finalError = shieldUnavailable ? "proxy_unavailable" : error;
     const int finalStatus = shieldUnavailable ? 503
                            : result == CURLE_OK ? 0
@@ -67,10 +70,27 @@ void OutputRelay::complete(const Ref &r, CURLcode result) {
     // byte reached the client nothing may be replayed.
     const bool answered = result == CURLE_OK && r->code >= 100 &&
                           (r->error.empty() || r->error.starts_with("http_"));
+    // A refusal (401/403/429) is the member's verdict, not a proxy failure: while nothing reached
+    // the client, record it against this member and try the next candidate. Only when every
+    // candidate is refused does the last refusal go back to 9Router verbatim.
+    const bool refusal = !shieldUnavailable && !r->client->sent && !r->cancelled && refusalStatus(r->code) &&
+                         (answered || r->error.starts_with("http_"));
+    r->hasRefusal = refusal;
+    if (refusal) {
+        r->refusalAt = r->at;
+        r->refusalError = finalError;
+        r->lastError = finalError;
+        r->lastStatus = 0;
+        record(r, finalError, r->code);
+        ++r->at;
+        return advance(r, finalError, 0);
+    }
     if (answered || r->client->sent || r->cancelled) {
         record(r, finalError, r->code >= 100 ? r->code : finalStatus);
         return finish(r, finalError, finalStatus);
     }
+    r->lastError = finalError;
+    r->lastStatus = finalStatus;
     record(r, finalError, finalStatus);
     ++r->at;
     advance(r, finalError, finalStatus);
@@ -102,6 +122,7 @@ void OutputRelay::report(const Job &r, const std::string &error, int status, con
 }
 
 void OutputRelay::finish(const Ref &r, const std::string &error, int status) {
+    r->firstByte.cancel();
     if (r->pending) { // cancelled or shut down while an attempt was in flight
         r->pending = false;
         record(r, error, r->code >= 100 ? r->code : status);
@@ -115,7 +136,20 @@ void OutputRelay::finish(const Ref &r, const std::string &error, int status) {
         r->errorSource = "gateway";
     const auto keep = r;
     const auto elapsed = now() - keep->birth;
-    metrics.record(delivered, error, keep->errorSource, elapsed, keep->cancelled);
+    Tick attemptMs = 0;
+    for (const auto &attempt : keep->tries)
+        attemptMs += attempt.ms;
+    const auto deadtime = std::max<Tick>(0, elapsed - attemptMs);
+    metrics.deadtime.record(deadtime);
+    wiring.step.deadtime.record(deadtime);
+    if (keep->ttfb)
+        wiring.step.ttfb.record(keep->ttfb);
+    if (keep->failedOver) {
+        ++metrics.failovers;
+        ++wiring.step.failovers;
+        metrics.failover.record(std::max<Tick>(0, elapsed - keep->tries.back().ms));
+    }
+    metrics.record(delivered, error, keep->errorSource, elapsed, keep->cancelled, keep->ttfb);
     event(*keep, error.empty() ? "completed" : keep->cancelled ? "cancelled" : "failed", error);
     span(*keep, elapsed, error);
     const auto client = keep->client;
@@ -142,15 +176,18 @@ void OutputRelay::finish(const Ref &r, const std::string &error, int status) {
             body["trace"] = keep->correlation.trace;
         return client->reply(status, dump(body), "application/json", retry);
     }
-    keep->commit();
-    if (!status && client->method != "HEAD" && keep->code != 204 && keep->code != 304)
-        client->send("0\r\n\r\n");
+    if (client->sent) {
+        if (!status && client->method != "HEAD" && keep->code != 204 && keep->code != 304)
+            client->send("0\r\n\r\n");
+    } else {
+        keep->commit(!status);
+    }
     client->end();
 }
 
 void OutputRelay::reject(Peer client, const OutputTarget &target, const std::string &reason, int status,
-                         Tick retryMs, const Correlation &correlation) {
-    Job r;
+                         Tick retryMs, const Correlation &correlation, OutputDone done) {
+    Job r(wiring.io);
     r.client = std::move(client);
     r.id = target.requestId.empty() ? uid() : target.requestId;
     r.target = target;
@@ -168,6 +205,9 @@ void OutputRelay::reject(Peer client, const OutputTarget &target, const std::str
     metrics.record(r.code, error, "gateway", now() - r.birth);
     event(r, "rejected", error);
     span(r, now() - r.birth, error);
+    r.cancelled = r.client->closed;
+    r.retryAfterMs = retryMs;
+    report(r, error, r.code, done);
     if (r.client->closed || r.client->sent)
         return;
     wiring.flush->track(r.client);

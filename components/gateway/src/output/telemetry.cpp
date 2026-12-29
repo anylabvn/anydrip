@@ -37,13 +37,21 @@ void OutputRelay::span(const Job &r, Tick ms, const std::string &error) const {
 }
 
 J OutputRelay::stats(Tick t) {
-    return {{"active", jobs.size()}, {"limit", wiring.limit}, {"rate", metrics.rate(t)},
+    J statuses = J::object();
+    for (std::size_t code = 100; code < metrics.statuses.size(); ++code)
+        if (metrics.statuses[code])
+            statuses[std::to_string(code)] = metrics.statuses[code];
+    return {{"active", jobs.size()}, {"limit", wiring.limit}, {"peakActive", peakActive},
+            {"rate", metrics.rate(t)},
             {"totals", {{"received", metrics.received}, {"accepted", metrics.accepted},
                         {"rejected", metrics.rejected}, {"attempts", metrics.attempts}, {"ok", metrics.ok},
                         {"failed", metrics.failed - metrics.rejected}, {"cancelled", metrics.cancelled},
+                        {"failovers", metrics.failovers}, {"switches", metrics.switches},
                         {"transportErrors", metrics.transportErrors},
                         {"responseErrors", metrics.responseErrors}}},
-            {"statuses", metrics.statuses}, {"latency", latencyJson(metrics.latency)},
+            {"statuses", std::move(statuses)}, {"latency", latencyJson(metrics.latency)},
+            {"ttfb", latencyJson(metrics.ttfb)}, {"deadtime", latencyJson(metrics.deadtime)},
+            {"failover", latencyJson(metrics.failover)},
             {"errors", metrics.errors.json()}, {"rejections", metrics.rejections.json()}};
 }
 } // namespace anydrip

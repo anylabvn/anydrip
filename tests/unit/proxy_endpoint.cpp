@@ -1,4 +1,5 @@
 #include "anydrip/proxy/endpoint.hpp"
+#include "anydrip/proxy/state.hpp"
 #include "check.hpp"
 
 // The address rule for proxy lists: a list entry on this machine or a private network is
@@ -59,6 +60,43 @@ void aManualAddMayUseLocalAddresses() {
     CHECK(endpoint("127.0.0.1:8080", "http", true, false) == "http://127.0.0.1:8080");
     CHECK(endpoint("192.168.1.5:3128", "http", true, false) == "http://192.168.1.5:3128");
 }
+
+void rateLimitCooldownIsNeverShortened() {
+    ProxyPolicy policy;
+    policy.protocols = {"http"};
+    policy.admission = Admission::AnyPassing;
+    policy.freshMs = 60'000;
+    policy.quarantineAfter = 3;
+    ProxyRecord r;
+    r.url = "http://10.0.0.4:80";
+    applyCheck(r, {true, false, "", 5}, policy, 10);
+    CHECK(classify(r, policy, 10).state == ProxyState::Usable);
+    // A provider 429 cools the exit for the wait it was given and marks it due for the recheck
+    // as soon as that wait ends.
+    applyCheck(r, {false, false, "rate_limited", 5, true, 60'000}, policy, 1000);
+    CHECK(classify(r, policy, 1000).state == ProxyState::Cooling);
+    CHECK(r.cooldownUntil == 61'000 && r.due);
+    // A live traffic failure with a shorter pause must not shorten that wait.
+    applyTrafficFailure(r, 1, 500, 1001);
+    CHECK(r.cooldownUntil == 61'000);
+    CHECK(classify(r, policy, 60'999).state == ProxyState::Cooling);
+    CHECK(classify(r, policy, 61'000).state != ProxyState::Cooling);
+    // A later 429 with a longer wait extends it.
+    applyCheck(r, {false, false, "rate_limited", 5, true, 120'000}, policy, 2000);
+    CHECK(r.cooldownUntil == 122'000 && r.due);
+    CHECK(classify(r, policy, 121'999).state == ProxyState::Cooling);
+    // A 429 with no wait at all leaves normal scheduling in charge instead of spinning.
+    ProxyRecord zero;
+    zero.url = "http://10.0.0.5:80";
+    applyCheck(zero, {false, false, "rate_limited", 5, true, 0}, policy, 1000);
+    CHECK(!zero.due && classify(zero, policy, 1000).state != ProxyState::Cooling);
+    // An existing longer cooldown still marks the proxy due for the recheck when it ends.
+    ProxyRecord still;
+    still.url = "http://10.0.0.6:80";
+    still.cooldownUntil = 5000;
+    applyCheck(still, {false, false, "rate_limited", 5, true, 0}, policy, 1000);
+    CHECK(still.due && still.cooldownUntil == 5000);
+}
 } // namespace
 
 int main() {
@@ -68,6 +106,7 @@ int main() {
     loopbackNeedsTrustAndALiteralSourceAddress();
     allowedLoopbackEntryIsKept();
     aManualAddMayUseLocalAddresses();
+    rateLimitCooldownIsNeverShortened();
     std::cout << "proxy_endpoint passed\n";
     return 0;
 }

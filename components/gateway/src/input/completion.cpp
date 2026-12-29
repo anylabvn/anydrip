@@ -52,28 +52,57 @@ void InputRelay::complete(const Ref &r, CURLcode result) {
 bool InputRelay::retry(const Ref &r, const std::string &error, CURLcode, Tick t) {
     auto &circuit = windows[r->circuit];
     Tick delay = retryAfter(header(r->response, "retry-after"));
-    if ((r->code == 429 || r->code == 503) && delay && circuit.blocked < t + delay) {
-        circuit.blocked = t + delay;
+    // A 429/503 Retry-After is the wait of the member that answered, not a reason to keep the whole
+    // provider circuit shut for hours: the fleet replaces refused members, so the circuit re-checks
+    // after the breaker pause. A shorter Retry-After is still honoured exactly.
+    const Tick block = std::min<Tick>(delay, cfg.breakerPauseMs);
+    if ((r->code == 429 || r->code == 503) && block && circuit.blocked < t + block) {
+        circuit.blocked = t + block;
         circuit.blockedStatus = r->code;
     }
     const bool repeatable = retryable(error) && !denied(r->code);
-    if (repeatable && r->code != 429 && ++circuit.failures >= cfg.breakerFailures) {
-        if (circuit.blocked < t + cfg.breakerPauseMs) {
-            circuit.blocked = t + cfg.breakerPauseMs;
+    // Each consecutive opening doubles the pause up to the configured ceiling.
+    auto open = [&](bool probe) {
+        if (probe || circuit.blocked <= t)
+            circuit.opens = std::min(circuit.opens + 1, 20);
+        const Tick pause = std::min<Tick>(cfg.breakerPauseMs << std::min(std::max(circuit.opens, 1) - 1, 20),
+                                          cfg.breakerMaxPauseMs);
+        if (circuit.blocked < t + pause) {
+            circuit.blocked = t + pause;
             circuit.blockedStatus = 503;
         }
         circuit.failures = 0;
+        ++toRouter.breakerTrips;
+        ++wiring.step.breakerTrips;
         event(*r, "circuit_open", error);
-    } else if (error.empty())
+    };
+    if (r->probing) {
+        r->probing = false;
+        circuit.probing = false;
+        if (repeatable && r->code != 429)
+            open(true);
+        else {
+            circuit.opens = 0;
+            circuit.failures = 0;
+        }
+    } else if (repeatable && r->code != 429 && ++circuit.failures >= cfg.breakerFailures) {
+        open(false);
+    } else if (error.empty() || !repeatable) {
         circuit.failures = 0;
+        if (circuit.blocked <= t && r->code != 429 && r->code != 503)
+            circuit.opens = 0;
+    }
     retryWindow.trimOld(t);
-    delay = std::max(delay, cfg.retryDelayMs << (r->tries - 1));
+    const Tick attemptMs = r->sentAt ? std::max<Tick>(0, t - r->sentAt) : 0;
+    delay = std::max(delay, retryWaitMs(cfg.retryDelayMs, r->tries, attemptMs, r->code));
     if (!repeatable || !r->canRetry || r->client->sent || r->cancelled || r->tries > cfg.retries ||
         int(retryWindow.hits.size()) >= cfg.retryPerMinute || std::max(t + delay, circuit.blocked) >= r->deadline)
         return false;
     event(*r, "retry", error);
     ++toRouter.retried;
     ++inbound.retried;
+    ++wiring.step.retried;
+    toRouter.deadtime.record(delay);
     retryWindow.hits.push_back(t);
     detach(*r);
     r->due = t + delay;
@@ -96,12 +125,24 @@ void InputRelay::finish(const Ref &r, const std::string &error, int status, Tick
     event(*r, error.empty() ? "completed" : r->cancelled ? "cancelled" : "failed", error);
     const auto elapsed = now() - r->birth;
     span(*r, "input", "request", elapsed, error);
+    if (r->probing) { // cancelled or expired before the probe could resolve
+        r->probing = false;
+        if (const auto it = windows.find(r->circuit); it != windows.end())
+            it->second.probing = false;
+    }
     detach(*r);
-    inbound.record(delivered, error, r->errorSource, elapsed, r->cancelled);
+    const auto deadtime = std::max<Tick>(0, elapsed - r->attemptMs);
+    inbound.record(delivered, error, r->errorSource, elapsed, r->cancelled, r->ttfb);
+    inbound.deadtime.record(deadtime);
     wiring.step.latency.record(elapsed);
+    wiring.step.deadtime.record(deadtime);
+    if (r->ttfb)
+        wiring.step.ttfb.record(r->ttfb);
     if (!error.empty() || delivered >= 400)
         ++wiring.step.errors;
-    wiring.budget.reserved -= Tick(r->client->body.size() + r->policy.cap);
+    wiring.budget.reserved -= r->budgetReserved;
+    r->budgetReserved = 0;
+    r->budget = nullptr;
     const auto keep = r;
     jobs.erase(r->id);
     const auto client = keep->client;
@@ -120,10 +161,13 @@ void InputRelay::finish(const Ref &r, const std::string &error, int status, Tick
             client->fail(status, error, keep->id);
         return;
     }
-    keep->commit();
     const bool completeBody = error.empty() || (!status && keep->code >= 400) || (!status && !keep->sse);
-    if (completeBody && client->method != "HEAD" && keep->code != 204 && keep->code != 304)
-        client->send("0\r\n\r\n");
+    if (client->sent) {
+        if (completeBody && client->method != "HEAD" && keep->code != 204 && keep->code != 304)
+            client->send("0\r\n\r\n");
+    } else {
+        keep->commit(completeBody);
+    }
     client->end();
 }
 } // namespace anydrip

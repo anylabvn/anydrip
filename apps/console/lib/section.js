@@ -1,8 +1,9 @@
 import { h } from "./dom.js";
+import { icon } from "./icons.js";
 
 // A collapsible section with the light-blue bar of the FOC402 realtime view ("▾ Currents").
 export function createSection(title, { open = true, links = [], className = "" } = {}, ...body) {
-  const caret = h("span", { class: "caret", "aria-hidden": "true" }, "▾");
+  const caret = h("span", { class: "caret", "aria-hidden": "true" }, icon("chevronDown", 14));
   const toggle = h("button", { type: "button", class: "section-toggle", "aria-expanded": String(open) }, caret, h("span", null, title));
   const content = h("div", { class: "section-body" }, ...body);
   const root = h("section", { class: ("section " + className).trim(), "aria-label": title },

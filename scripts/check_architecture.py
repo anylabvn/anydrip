@@ -33,6 +33,17 @@ def check():
                 errors.append(f'{source}: namespace import in public header')
         if not (component / 'CMakeLists.txt').is_file():
             errors.append(f'{component}: missing component target')
+    transparent = [
+        ROOT / 'components' / 'gateway' / 'src' / 'output',
+        ROOT / 'components' / 'gateway' / 'src' / 'exchange.cpp',
+        ROOT / 'components' / 'control' / 'src' / 'bridge.cpp',
+        ROOT / 'components' / 'network' / 'src' / 'tunnel',
+    ]
+    for path in transparent:
+        sources = [path] if path.is_file() else [*path.rglob('*.cpp'), *path.rglob('*.hpp')]
+        for source in sources:
+            if re.search(r'opencode', source.read_text(encoding='utf8'), re.IGNORECASE):
+                errors.append(f'{source}: relay path must stay transparent (opencode reference)')
     if errors:
         raise SystemExit('\n'.join(errors))
     print(f'{len(DEPENDENCIES)} component boundaries passed')

@@ -74,6 +74,14 @@ export const draft = {
     serverErrors.delete(key);
     changed();
   },
+  revertMany(keys) {
+    let any = false;
+    for (const key of keys) {
+      if (edits.delete(key)) any = true;
+      if (serverErrors.delete(key)) any = true;
+    }
+    if (any) changed();
+  },
   clear() {
     edits.clear();
     serverErrors.clear();

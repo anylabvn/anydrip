@@ -4,12 +4,15 @@
 namespace anydrip {
 namespace {
 // Forward API protocol metadata only, never browser, session or router control credentials.
-bool protocolHeader(const std::string &key) {
-    static const std::set<std::string> names = {
+bool protocolHeader(std::string_view name) {
+    static constexpr std::string_view names[] = {
         "accept", "accept-language", "content-type", "content-encoding", "user-agent", "x-request-id",
         "request-id", "idempotency-key", "x-idempotency-key", "anthropic-version", "anthropic-beta",
         "openai-organization", "openai-project", "openai-beta", "openai-version"};
-    return names.contains(key) || key.starts_with("x-stainless-");
+    for (const auto fixed : names)
+        if (equalsLower(name, fixed))
+            return true;
+    return startsWithLower(name, "x-stainless-");
 }
 
 bool cleanValue(const std::string &value) {
@@ -22,7 +25,8 @@ bool validCredential(const std::string &value) {
 }
 
 bool validCandidate(const OutputCandidate &candidate) {
-    return validCredential(candidate.credential) && cleanValue(candidate.userAgent) &&
+    const bool credential = candidate.auth == OutputCandidate::Auth::None || validCredential(candidate.credential);
+    return credential && cleanValue(candidate.userAgent) &&
            std::all_of(candidate.identity.begin(), candidate.identity.end(),
                        [](const auto &header) { return cleanValue(header.first) && cleanValue(header.second); });
 }
@@ -33,7 +37,7 @@ bool hasProxy(const OutputCandidate &candidate) {
 } // namespace
 
 void OutputRelay::forward(Peer client, OutputTarget target, Correlation correlation, OutputDone done) {
-    const auto r = std::make_shared<Job>();
+    const auto r = std::make_shared<Job>(wiring.io);
     r->client = std::move(client);
     r->id = target.requestId.empty() ? uid() : target.requestId;
     r->target = std::move(target);
@@ -60,7 +64,7 @@ void OutputRelay::forward(Peer client, OutputTarget target, Correlation correlat
         return refuse(draining ? "draining" : "overload", 503);
     wiring.budget.reserved += Tick(r->reserved);
     r->done = std::move(done);
-    r->policy = {StreamMode::Passthrough, false, true, r->reserved, 0, cfg.backlogBytes, cfg.eventBytes};
+    r->policy = {StreamMode::Passthrough, false, true, r->reserved, 0, cfg.backlogBytes, cfg.eventBytes, true, true};
     r->client->cancel = [this, guard = std::weak_ptr<bool>(alive), job = std::weak_ptr<Job>(r)] {
         asio::post(wiring.io, [this, guard, job] {
             const auto ref = job.lock();
@@ -71,6 +75,8 @@ void OutputRelay::forward(Peer client, OutputTarget target, Correlation correlat
         });
     };
     jobs[r->id] = r;
+    peakActive = std::max(peakActive, int(jobs.size()));
+    wiring.step.peakActive = std::max(wiring.step.peakActive, int(jobs.size()));
     ++metrics.received;
     ++metrics.accepted;
     ++wiring.step.outbound;
@@ -83,7 +89,7 @@ void OutputRelay::addHeaders(Job &r) {
     const auto &candidate = r.candidate();
     if (candidate.auth == OutputCandidate::Auth::ApiKey)
         r.addHeader("x-api-key", candidate.credential);
-    else
+    else if (candidate.auth == OutputCandidate::Auth::Bearer)
         r.addHeader("Authorization", "Bearer " + candidate.credential);
     auto drop = hop(r.client->headers);
     for (const auto &[name, value] : candidate.identity) {
@@ -95,8 +101,7 @@ void OutputRelay::addHeaders(Job &r) {
         drop.insert("user-agent");
     }
     for (const auto &[name, value] : r.client->headers) {
-        const auto key = lower(name);
-        if (protocolHeader(key) && !drop.contains(key))
+        if (protocolHeader(name) && !drop.contains(name))
             r.addHeader(name, value);
     }
     r.addHeader("Accept-Encoding", "identity");
@@ -120,12 +125,41 @@ void OutputRelay::record(const Ref &r, const std::string &error, int status) {
     attempt.error = safeError(error);
     attempt.status = status;
     attempt.ms = r->attemptAt ? std::max<Tick>(0, now() - r->attemptAt) : 0;
+    attempt.retryAfterMs = r->retryAfterMs;
+    attempt.shielded = !candidate.transportProxy.empty();
+    attempt.established = r->established;
+    attempt.proxyFailure = r->proxyFailure && !localError(error);
     r->tries.push_back(std::move(attempt));
 }
 
+void OutputRelay::armFirstByte(const Ref &r, Tick remaining) {
+    if (cfg.firstByteMs <= 0)
+        return;
+    const Tick wait = std::min(cfg.firstByteMs, remaining);
+    r->firstByte.expires_after(std::chrono::milliseconds(std::max<Tick>(1, wait)));
+    r->firstByte.async_wait([this, guard = std::weak_ptr<bool>(alive), job = std::weak_ptr<Job>(r)](auto ec) {
+        if (ec || guard.expired())
+            return;
+        const auto ref = job.lock();
+        if (!ref || !ref->pending || !jobs.contains(ref->id) || jobs.at(ref->id) != ref)
+            return;
+        // A held refusal only needs its head to fail over; a normal response is safe once its first
+        // body byte has been committed.
+        if (ref->ttfb && !(refusalStatus(ref->code) && !ref->client->sent))
+            return;
+        ref->stop(loop);
+        complete(ref, CURLE_OPERATION_TIMEDOUT);
+    });
+}
+
 void OutputRelay::advance(const Ref &r, const std::string &error, int status) {
-    if (r->at < attemptBudget(r->target))
+    if (r->at < attemptBudget(r->target)) {
+        r->failedOver = true;
+        ++metrics.switches;
+        ++wiring.step.switches;
+        event(*r, "failover", error);
         return launch(r);
+    }
     finish(r, error, status);
 }
 
@@ -133,37 +167,46 @@ void OutputRelay::launch(const Ref &r) {
     const auto budget = attemptBudget(r->target);
     while (r->at < budget) {
         const auto &candidate = r->target.candidates[r->at];
+        const auto *previous = r->current;
+        const auto previousRoute = r->routeProxy;
+        const Tick previousRetryAfter = r->retryAfterMs;
         r->current = &candidate;
         r->routeProxy.clear();
         r->attemptAt = now();
-        if (!validCandidate(candidate)) {
-            record(r, "invalid_candidate", 0);
+        r->retryAfterMs = 0;
+        r->proxyFailure = false;
+        r->established = false;
+        auto skipped = [&](const std::string &error, int status) {
+            record(r, error, status);
             ++r->at;
+            if (!r->lastError.empty()) {
+                // A skipped candidate never ran: the outcome keeps naming the candidate that failed.
+                r->current = previous;
+                r->routeProxy = previousRoute;
+                r->retryAfterMs = previousRetryAfter;
+            }
+        };
+        if (!validCandidate(candidate)) {
+            skipped("invalid_candidate", 0);
             continue;
         }
         if (r->target.proxyRequired && !hasProxy(candidate)) {
-            record(r, "proxy_unavailable", 503);
-            ++r->at;
+            skipped("proxy_unavailable", 503);
             continue;
         }
         r->stop(loop); // detach the previous attempt before reusing the exchange
+        r->code = 0;
         const bool shielded = !candidate.transportProxy.empty();
-        const auto h = r->prepare(candidate.url, long(cfg.timeoutMs),
-                                  long(shielded ? cfg.shieldConnectMs : cfg.connectMs));
+        const auto timeout = r->target.timeoutMs ? r->target.timeoutMs : cfg.timeoutMs;
+        const Tick elapsed = now() - r->birth;
+        if (elapsed >= timeout)
+            return finish(r, "timeout", 504);
+        const Tick remaining = timeout - elapsed;
         const auto &proxy = shielded ? candidate.transportProxy : candidate.proxy;
-        // An empty value disables environment proxies; an explicit one ignores NO_PROXY.
-        curl_easy_setopt(h, CURLOPT_PROXY, proxy.c_str());
-        curl_easy_setopt(h, CURLOPT_NOPROXY, "");
-        if (shielded) {
-            // The loopback relay only speaks CONNECT, including for a plain HTTP origin.
-            curl_easy_setopt(h, CURLOPT_HTTPPROXYTUNNEL, 1L);
-            // Its authentication is per request: a cached connection would keep the route reserved.
-            curl_easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
-        }
-        curl_easy_setopt(h, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
-        curl_easy_setopt(h, CURLOPT_HEADEROPT, CURLHEADER_SEPARATE);
+        r->firstByte.cancel();
+        r->prepare(candidate.url, long(remaining), long(shielded ? cfg.shieldConnectMs : cfg.connectMs), proxy, shielded);
         addHeaders(*r);
-        r->client->expire(int(cfg.timeoutMs / 1000));
+        r->client->expire(int(std::max<Tick>(1, (remaining + 999) / 1000)));
         r->client->drained = [job = std::weak_ptr<Job>(r)] {
             if (const auto ref = job.lock())
                 ref->resume();
@@ -171,6 +214,7 @@ void OutputRelay::launch(const Ref &r) {
         ++metrics.attempts;
         event(*r, "dispatched");
         r->pending = true;
+        armFirstByte(r, remaining);
         if (!r->start(loop, [this, job = std::weak_ptr<Job>(r)](CURLcode code) {
                 if (const auto ref = job.lock())
                     complete(ref, code);
@@ -180,8 +224,15 @@ void OutputRelay::launch(const Ref &r) {
         }
         return;
     }
+    if (r->hasRefusal) {
+        // Every remaining candidate was skipped: the held refusal is the provider's final answer.
+        r->current = &r->target.candidates[r->refusalAt];
+        return finish(r, r->refusalError, 0);
+    }
     if (r->tries.empty())
         return finish(r, "provider_unavailable", 503);
+    if (!r->lastError.empty())
+        return finish(r, r->lastError, r->lastStatus ? r->lastStatus : 502);
     const auto &last = r->tries.back();
     finish(r, last.error, last.status ? last.status : 502);
 }

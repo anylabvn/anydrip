@@ -81,7 +81,7 @@ void Reconciler::planned(int status, const std::string &error, std::shared_ptr<c
         for (const auto &member : state.members) {
             if (!member.active())
                 continue;
-            key |= !env(memberKeyEnv(state.fleet, member.index).c_str()).empty();
+            key |= state.fleet.noAuth() || !this->key(member.id).empty();
             open |= routable.contains(member.id);
         }
         if (key)
@@ -96,6 +96,7 @@ void Reconciler::planned(int status, const std::string &error, std::shared_ptr<c
             input.staleKey.insert(id);
     }
     RemotePlan plan = planRemote(input);
+    readyFleets = plan.ready;
     for (auto &[id, state] : fleets) {
         bool changed = false;
         if (const auto ids = plan.observed.find(id); ids != plan.observed.end() &&
@@ -104,25 +105,21 @@ void Reconciler::planned(int status, const std::string &error, std::shared_ptr<c
             state.connectionId = ids->second.second;
             changed = true;
         }
-        const auto recorded = state.replacements.size();
-        if (promote(state, plan.ready, epoch(), state.fleet.recovery(config.defaults).replacesRefusals())) {
-            changed = localDue = remoteDue = true;
-            for (auto i = recorded; i < state.replacements.size(); ++i) {
-                J meta = state.replacements[i];
-                meta["fleet"] = state.fleet.id;
-                meta["provider"] = meta["newId"];
-                meta["level"] = "warn";
-                hooks.log("fleet", "member_replaced", meta);
-            }
+        if (const auto pool = plan.proxyPools.find(id); pool != plan.proxyPools.end() &&
+            state.proxyPoolId != pool->second) {
+            state.proxyPoolId = pool->second;
+            changed = true;
         }
+        if (promoteReady(state, plan.ready))
+            changed = localDue = remoteDue = true;
         if (changed)
             persist(state);
     }
     const bool promoted = remoteDue;
-    verifyMembers(plan.ready);
     provisioned = plan.provisioned;
     foreign = plan.foreign;
     finishRemovals(plan);
+    verifyMembers(plan.ready);
     if (plan.actions.empty()) {
         busy = false;
         backoff = 0;
@@ -130,6 +127,8 @@ void Reconciler::planned(int status, const std::string &error, std::shared_ptr<c
         routerError.clear();
         nextRemote = promoted ? 0 : now() + config.intervalMs;
         verify();
+        if (remoteDue)
+            observeRemote();
         return;
     }
     job->actions = std::move(plan.actions);
@@ -215,7 +214,10 @@ void Reconciler::applied(std::shared_ptr<Job> job) {
             state.nodeId = result.id;
         if (action.kind == Kind::CreateConnection)
             state.connectionId = result.id;
-        if (action.kind == Kind::CreateConnection || action.kind == Kind::UpdateConnection)
+        if (action.kind == Kind::CreateProxyPool)
+            state.proxyPoolId = result.id;
+        if (action.kind == Kind::CreateConnection || action.kind == Kind::UpdateConnection ||
+            action.kind == Kind::CreateProxyPool || action.kind == Kind::UpdateProxyPool)
             if (const auto key = job->credentials.find(action.owner); key != job->credentials.end())
                 appliedKeys[action.owner] = std::hash<std::string>{}(key->second);
         persist(state);
@@ -228,10 +230,27 @@ void Reconciler::applied(std::shared_ptr<Job> job) {
     } else if (job->cut || ++chained < maxChainedPasses) {
         backoff = nextRemote = 0;
         remoteDue = true;
+        observeRemote();
     } else { // still not converged: do not spin on a 9Router that ignores writes
         chained = 0;
         backOff();
     }
+}
+
+// A verified successor takes the old member's place as soon as the fleet's resources are in sync.
+bool Reconciler::promoteReady(FleetState &state, const std::set<std::string> &ready) {
+    const auto recorded = state.replacements.size();
+    if (!promote(state, ready, epoch(), state.fleet.recovery(config.defaults).replacesRefusals()))
+        return false;
+    for (auto i = recorded; i < state.replacements.size(); ++i) {
+        J meta = state.replacements[i];
+        meta["fleet"] = state.fleet.id;
+        meta["provider"] = meta["newId"];
+        meta["level"] = "warn";
+        hooks.log("fleet", "member_replaced", meta);
+    }
+    finishRemovals(RemotePlan{}); // keep the pool at its configured size at once
+    return true;
 }
 
 void Reconciler::finishRemovals(const RemotePlan &plan) {
@@ -241,7 +260,10 @@ void Reconciler::finishRemovals(const RemotePlan &plan) {
         for (const auto &member : state.members)
             if (member.retiring) {
                 latencies.erase(member.id);
+                memberFailovers.erase(member.id);
+                ttfbSamples.erase(member.id);
                 verifyAfter.erase(member.id);
+                probesInFlight.erase(member.id);
             }
         std::erase_if(state.members, [](const Member &m) { return m.retiring; });
         if (state.members.size() != before)
@@ -258,10 +280,13 @@ void Reconciler::finishRemovals(const RemotePlan &plan) {
         // The fleet record goes last, after its provider is gone from 9Router.
         if (state.removing) {
             db.erase("fleet:" + id);
+            traffic.erase(id);
             hooks.log("fleet", "removed", {{"fleet", id}, {"level", "info"}});
+            readyFleets.erase(id);
             fleets.erase(it);
         }
     }
+    rebuildMemberIndex();
 }
 
 // The fleet provider is called once through the bridge with the fleet credential; the member the
@@ -269,7 +294,8 @@ void Reconciler::finishRemovals(const RemotePlan &plan) {
 // answers. A successor waiting to be swapped in is proven first.
 void Reconciler::verifyMembers(const std::set<std::string> &ready) {
     for (const auto &[id, state] : fleets) {
-        if (state.removing || !state.fleet.enabled || !ready.contains(id) || state.credential.empty())
+        if (state.removing || !state.fleet.enabled || !ready.contains(id) || state.credential.empty() ||
+            state.fleet.models.empty())
             continue;
         std::vector<const Member *> targets;
         for (const auto &member : state.members) {
@@ -282,13 +308,23 @@ void Reconciler::verifyMembers(const std::set<std::string> &ready) {
         std::stable_sort(targets.begin(), targets.end(),
                          [](const Member *a, const Member *b) { return a->standby && !b->standby; });
         for (const auto *target : targets) {
-            if (verifyAfter[target->id] > now())
+            const Tick at = now();
+            if (verifyAfter[target->id] > at)
                 continue;
-            verifyAfter[target->id] = now() + state.fleet.recovery(config.defaults).providerPauseSec * Tick(1000);
-            if (hooks.probe)
+            // A slow probe (opencode retries a 429 once) can outlive providerPauseSec. Keep one
+            // probe per member in flight instead of piling up duplicates on the probe workers.
+            const Tick limit = Tick(std::max(1, config.probeTimeoutMs)) * 2 + 5000;
+            if (const auto pending = probesInFlight.find(target->id);
+                pending != probesInFlight.end() && at - pending->second < limit)
+                continue;
+            verifyAfter[target->id] = at + state.fleet.recovery(config.defaults).providerPauseSec * Tick(1000);
+            if (hooks.probe) {
+                probesInFlight[target->id] = at;
                 hooks.probe(id, target->id,
                             state.fleet.kind == "anthropic-compatible" ? "x-api-key: " + state.credential
-                                                                      : "Authorization: Bearer " + state.credential);
+                                                                      : "Authorization: Bearer " + state.credential,
+                            state.fleet.kind, state.fleet.models.front());
+            }
         }
     }
 }

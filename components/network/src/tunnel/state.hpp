@@ -4,6 +4,7 @@
 #include "anydrip/network/tunnel_config.hpp"
 #include "metrics.hpp"
 #include "route_book.hpp"
+#include <unordered_map>
 
 namespace anydrip {
 // One byte window per direction of a tunnel; a fixed memory bound, not a tuning knob.
@@ -29,7 +30,7 @@ struct ProxyRelay::State : std::enable_shared_from_this<ProxyRelay::State> {
         std::set<std::string> tried, attempted;
         std::set<std::uint64_t> candidates;
         std::uint64_t winner = 0, revision = 0;
-        std::array<char, tunnelChunk> up{};
+        std::array<char, tunnelChunk> up;
         std::size_t upSize = 0, upOffset = 0;
         bool reading = false, eof = false, established = false, validating = false, announced = false, warm = false;
         Tick bytesUp = 0, bytesDown = 0;
@@ -49,9 +50,19 @@ struct ProxyRelay::State : std::enable_shared_from_this<ProxyRelay::State> {
         bool ready = false, readWait = false, writeWait = false, writing = false, retrying = false,
              sendClosed = false, remoteEof = false, clientSendClosed = false, validating = false,
              setupFinished = false, warmAttempt = false;
-        std::array<char, tunnelChunk> down{};
+        std::array<char, tunnelChunk> down;
         Tunnel(asio::io_context &io, std::uint64_t n) : id(n), socket(io), retry(io) {}
         ~Tunnel();
+    };
+
+    struct TunnelCounts {
+        struct Entry { int ready = 0, pending = 0; };
+        std::unordered_map<std::string, Entry> byDestination;
+        int standby = 0;
+        int held(const std::string &key) const {
+            const auto it = byDestination.find(key);
+            return it == byDestination.end() ? 0 : it->second.ready + it->second.pending;
+        }
     };
 
     asio::io_context &io;
@@ -65,10 +76,12 @@ struct ProxyRelay::State : std::enable_shared_from_this<ProxyRelay::State> {
     tunnel::Metrics metrics;
     bool draining = false, stopped = false, controllerArmed = false;
     std::uint64_t sequence = 0, configuration = 0;
+    Tick nextPrune = 0;
     std::string refillCursor;
     std::map<std::uint64_t, std::shared_ptr<Session>> sessions;
     std::map<std::uint64_t, std::shared_ptr<Tunnel>> tunnels;
     std::map<std::string, Destination> destinations;
+    std::unordered_map<std::string, std::string> scopeGenerations;
 
     State(asio::io_context &, int, TunnelConfig, Resolve, Hooks);
     ~State();
@@ -92,7 +105,6 @@ struct ProxyRelay::State : std::enable_shared_from_this<ProxyRelay::State> {
     void finishSession(std::uint64_t, const std::string &error, bool routeFailure = false);
     // race.cpp
     void launch(const std::shared_ptr<Session> &, bool racing = false);
-    std::shared_ptr<Tunnel> takeWarm(const std::shared_ptr<Session> &, const std::string &proxy);
     void scheduleBackup(const std::shared_ptr<Session> &);
     void choose(const std::shared_ptr<Session> &, const std::shared_ptr<Tunnel> &, bool warm);
     void establish(const std::shared_ptr<Session> &, const std::shared_ptr<Tunnel> &);
@@ -114,13 +126,15 @@ struct ProxyRelay::State : std::enable_shared_from_this<ProxyRelay::State> {
     void pump(std::uint64_t);
     // warm_pool.cpp
     static std::string destinationKey(const RouteLease &, const std::string &);
+    TunnelCounts countTunnels() const;
     int desired(const Destination &) const;
+    int desired(const Destination &, Tick t) const;
     int readyCount(const std::string &) const;
     int pendingCount(const std::string &) const;
     int standbyCount() const;
     void demand(const std::shared_ptr<Session> &);
     void reconcile();
-    void armController();
+    void armController(const TunnelCounts *counts = nullptr);
     // warm_refill.cpp
     void refill(const std::string &);
     void refillResolved(const std::string &, std::uint64_t, RouteLease);

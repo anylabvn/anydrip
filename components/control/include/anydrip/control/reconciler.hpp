@@ -3,24 +3,29 @@
 #include "anydrip/control/fleet/health.hpp"
 #include "anydrip/control/fleet/planner.hpp"
 #include "anydrip/control/fleet/status.hpp"
+#include "anydrip/core/metrics.hpp"
 #include "anydrip/storage/database.hpp"
 #include <asio.hpp>
+#include <unordered_map>
 
 namespace anydrip {
 struct ReconcilerConfig {
     FleetDefaults defaults;
-    std::string routerUrl;
+    std::string routerUrl, inputUrl; // this app's own 9Router and input relay: never a fleet upstream
     Tick intervalMs = 0, backoffMs = 0, backoffMaxMs = 0, verifyMs = 0, applyTimeoutMs = 0;
-    int routerTimeoutMs = 0, latencySamples = 0;
+    int routerTimeoutMs = 0, latencySamples = 0, probeTimeoutMs = 20000;
     static ReconcilerConfig from(const Settings &settings, const std::string &routerUrl);
 };
 
 struct ReconcilerHooks {
     std::function<void(std::function<void()>)> post; // back to the owning thread
     std::function<void(std::string area, std::string event, J meta)> log;
-    // Calls GET /bridge/<fleet>/v1/models like 9Router would, naming the member to prove; the
-    // answer arrives as an outcome attributed to that member.
-    std::function<void(std::string fleetId, std::string memberId, std::string header)> probe;
+    // Calls the fleet's chat endpoint through the bridge like 9Router would, naming the member to
+    // prove; the answer arrives as an outcome attributed to that member. A real request is what
+    // tells a usable member from one whose exit address the AI service refuses (429).
+    std::function<void(std::string fleetId, std::string memberId, std::string header, std::string kind,
+                       std::string model)>
+        probe;
     // Calls proxy.checkUrl with no proxy and no fleet traffic; the answer decides whether the
     // service or the proxies are down. Runs on a worker, never on the owning thread.
     std::function<void(std::function<void(bool reachable)>)> checkUrl;
@@ -44,6 +49,7 @@ class Reconciler {
     void configure(const ReconcilerConfig &config);
     void pulse();
     void trigger();     // local facts changed, re-read on the next pulse
+    void kick();        // run a due local pass and remote cycle now, without waiting for the pulse
     void refresh();     // re-read them now
     void stop();
 
@@ -56,9 +62,14 @@ class Reconciler {
     void adopt(FleetState state); // migration of stored data
 
     // Traffic.
+    const FleetDefaults &defaults() const { return config.defaults; }
     const FleetState *fleet(const std::string &fleetId) const;
     MemberRef find(const std::string &memberId) const;
-    std::vector<std::string> routes(const std::string &memberId) const;
+    // Routes as of the last local pass; a reference so per-request selection copies nothing.
+    const std::vector<std::string> &routes(const std::string &memberId) const;
+    const std::string &key(const std::string &memberId) const;       // upstream key from the environment
+    const std::string &authority(const std::string &fleetId) const;  // host:port of the fleet upstream
+    double latency(const std::string &memberId) const; // average of recent successful calls, 0 when unmeasured
     bool stopped(const std::string &memberId) const; // broken and waiting for the operator
     void used(const std::string &memberId, const std::string &proxy);
     void blocked(const std::string &memberId);
@@ -73,6 +84,7 @@ class Reconciler {
 
   private:
     struct Job; // one planned batch of writes
+    void refreshProviderProbe();
     void local();
     void observeRemote();
     void planned(int status, const std::string &error, std::shared_ptr<const RouterSnapshot> seen);
@@ -80,6 +92,7 @@ class Reconciler {
     void applyRemote(std::shared_ptr<Job> job); // the writes, on the remote worker
     void verify();
     void verifyMembers(const std::set<std::string> &ready);
+    bool promoteReady(FleetState &state, const std::set<std::string> &ready);
     void blame(const std::string &memberId, const OutputOutcome &result);
     bool takeProof(FleetState &state, Member &member, const OutputOutcome &outcome);
     void finishRemovals(const RemotePlan &plan);
@@ -101,6 +114,7 @@ class Reconciler {
     J status(const FleetState &state) const;
     FleetState &required(const std::string &id);
     Member *memberById(const std::string &memberId, FleetState **fleet = nullptr);
+    void rebuildMemberIndex();
     void persist(const FleetState &state);
     void changedByUser(FleetState &state);
     std::set<std::string> suspendedMembers() const;
@@ -111,19 +125,38 @@ class Reconciler {
     ReconcilerHooks hooks;
     ReconcilerConfig config;
     Fleets fleets;
-    std::vector<ProxyView> views;   // supply as of the last local pass
+    std::unordered_map<std::string_view, std::pair<FleetState *, Member *>> memberIndex;
+    std::map<std::string, std::vector<std::string>> routeCache; // member -> routes at the last local pass
+    std::set<std::string> usedDirty; // per-request fleets whose last-used proxy needs a write
     std::set<std::string> routable; // members that had a way out at that pass
     std::unique_ptr<asio::thread_pool> remote;
     std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
     std::set<std::string> provisioned, foreign; // fleet ids
-    std::map<std::string, Tick> verifyAfter; // fleet -> earliest next probe
+    std::set<std::string> readyFleets;          // fleets whose 9Router resources were in sync at the last observe
+    std::map<std::string, Tick> verifyAfter; // member -> earliest next probe
+    std::map<std::string, Tick> probesInFlight; // member -> when its current probe started
+    ProviderProbe providerProbeCache;
+    std::string providerProbeKey;
+    bool providerProbeSet = false;
     std::map<std::string, std::size_t> appliedKeys; // fleet -> hash of the credential written this run
     std::map<std::string, int> writeErrors;         // fleet -> consecutive rejected writes
     std::map<std::string, std::deque<Tick>> latencies;
+    mutable std::map<std::string, std::string> memberKeys;      // member -> upstream key
+    mutable std::map<std::string, std::string> fleetAuthorities; // fleet -> host:port
+    std::set<std::string> dirtyPersist; // fleets whose counters changed since the last local pass
+    // In-memory traffic facts since process start, for switching and deadtime diagnostics.
+    struct FleetTraffic {
+        Tick requests = 0, ok = 0, failed = 0, failovers = 0, switches = 0;
+        DurationHistogram failover, ttfb;
+    };
+    std::map<std::string, FleetTraffic> traffic;      // fleet id -> traffic facts
+    std::map<std::string, Tick> memberFailovers;      // member id -> times it failed over to another member
+    std::map<std::string, std::deque<Tick>> ttfbSamples; // member id -> recent successful TTFB samples
     int routerStatus = -1, chained = 0;
     std::string routerError;
     Tick nextRemote = 0, nextLocal = 0, nextVerify = 0, backoff = 0;
     bool busy = false, localDue = true, remoteDue = true, observed = false, askedCheck = false;
+    bool urgent = false;
     CheckAddress checkAddress = CheckAddress::Unknown;
 };
 } // namespace anydrip

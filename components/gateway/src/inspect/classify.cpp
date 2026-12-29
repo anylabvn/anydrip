@@ -1,6 +1,7 @@
 #include "anydrip/gateway/guard.hpp"
 #include "anydrip/core/settings.hpp"
 #include <curl/curl.h>
+#include <unordered_set>
 
 namespace anydrip {
 namespace {
@@ -47,12 +48,21 @@ std::string appError(const J &j) {
 }
 
 bool retryable(const std::string &error) {
-    static const std::set<std::string> safe = {
+    static const std::unordered_set<std::string_view> safe = {
         "dns",           "connect",      "reset",        "timeout",     "truncated",
         "empty",         "empty_stream", "invalid_json", "invalid_sse", "empty_choices",
         "empty_message", "temporary",    "http_408",     "http_429",    "http_500",
         "http_502",      "http_503",     "http_504",     "http_529",    "tool_incomplete"};
     return safe.contains(error);
+}
+
+Tick retryWaitMs(Tick baseMs, int tries, Tick attemptMs, int status) {
+    const int step = std::max(0, tries - 1);
+    const Tick base = baseMs << step;
+    if (status == 429)
+        return base;
+    const Tick floor = std::min<Tick>(base, Tick(25) << step);
+    return std::clamp<Tick>(attemptMs, floor, base);
 }
 
 Tick retryAfter(const std::string &value) {

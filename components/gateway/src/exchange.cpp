@@ -1,4 +1,5 @@
 #include "exchange.hpp"
+#include "shared.hpp"
 
 namespace anydrip {
 namespace {
@@ -12,19 +13,7 @@ std::size_t onHeader(char *data, std::size_t, std::size_t n, void *user) {
         x.response.clear();
         x.ready = false;
     } else if (line.empty() && x.code >= 200 && !x.ready) {
-        x.ready = true;
-        const auto type = lower(header(x.response, "content-type"));
-        x.sse = type.starts_with("text/event-stream");
-        x.plain = type.find("json") != std::string::npos;
-        const auto encoding = lower(header(x.response, "content-encoding"));
-        x.raw = x.policy.mode == StreamMode::Passthrough || x.client->method == "HEAD" || x.code == 204 ||
-                x.code == 304 || (!encoding.empty() && encoding != "identity");
-        if (x.code >= 400)
-            x.error = "http_" + std::to_string(x.code);
-        else if (x.policy.inference && !x.raw && x.code >= 200 && x.code < 300 && !x.plain && !x.sse)
-            x.error = "content_type";
-        if (x.raw || (x.policy.mode == StreamMode::Adaptive && !x.sse && !x.plain && x.error.empty()))
-            x.commit();
+        x.onResponseHead(x.code, x.response);
     } else if (!x.ready) {
         if (const auto p = line.find(':'); p != std::string::npos)
             x.response.emplace_back(line.substr(0, p), trim(line.substr(p + 1)));
@@ -34,39 +23,15 @@ std::size_t onHeader(char *data, std::size_t, std::size_t n, void *user) {
 
 std::size_t onData(char *data, std::size_t, std::size_t n, void *user) {
     auto &x = *static_cast<Exchange *>(user);
-    if (x.client->queued > x.policy.backlog) {
-        x.paused = true;
-        return CURL_WRITEFUNC_PAUSE;
-    }
-    if (!x.ttfb)
-        x.ttfb = now() - x.sentAt;
-    const std::string_view part(data, n);
-    if (!x.raw && x.sse && x.error.empty()) {
-        try {
-            x.events->feed(part);
-        } catch (const J::exception &) {
-            x.events->error = "invalid_sse";
-        }
-        x.error = x.events->error;
-        if (!x.error.empty())
-            return 0;
-    }
-    if (x.client->sent) {
-        x.client->chunk(part);
+    switch (x.feedData(std::string_view(data, n))) {
+    case DataFlow::Ok:
         return n;
-    }
-    if (x.held.size() + n > x.policy.cap) {
-        x.error = "buffer_limit";
+    case DataFlow::Pause:
+        return CURL_WRITEFUNC_PAUSE;
+    case DataFlow::Abort:
         return 0;
     }
-    x.held += part;
-    if (x.error.empty() && x.policy.mode != StreamMode::Full) {
-        if (x.sse && (x.events->meaningful || (x.events->valid && x.held.size() >= x.policy.initial)))
-            x.commit();
-        else if (!x.sse && x.policy.mode == StreamMode::Initial && x.held.size() >= x.policy.initial)
-            x.commit();
-    }
-    return n;
+    return 0;
 }
 
 int onRequestReady(void *user, char *, char *, int, int) {
@@ -82,17 +47,21 @@ void Exchange::release() {
     curl_slist_free_all(std::exchange(fields, nullptr));
 }
 
-CURL *Exchange::prepare(const std::string &url, long timeoutMs, long connectMs) {
-    release();
+CURL *Exchange::prepare(const std::string &url, long timeoutMs, long connectMs, const std::string &proxy,
+                        bool shielded) {
+    curl_slist_free_all(std::exchange(fields, nullptr));
     response.clear();
     held.clear();
     error.clear();
     events.emplace(policy.eventLimit);
     code = 0;
     ttfb = 0;
-    ready = raw = sse = plain = paused = established = false;
+    ready = raw = sse = plain = paused = established = attached = false;
     sentAt = now();
-    easy = curl_easy_init();
+    if (easy)
+        curl_easy_reset(easy);
+    else
+        easy = curl_easy_init();
     require(easy != nullptr, "Cannot create transfer");
     curl_easy_setopt(easy, CURLOPT_URL, url.c_str());
     curl_easy_setopt(easy, CURLOPT_PATH_AS_IS, 1L);
@@ -114,6 +83,17 @@ CURL *Exchange::prepare(const std::string &url, long timeoutMs, long connectMs) 
         curl_easy_setopt(easy, CURLOPT_POSTFIELDS, client->body.c_str());
         curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, long(client->body.size()));
     }
+    // An empty value disables environment proxies; an explicit one ignores NO_PROXY.
+    curl_easy_setopt(easy, CURLOPT_PROXY, proxy.c_str());
+    curl_easy_setopt(easy, CURLOPT_NOPROXY, "");
+    if (shielded) {
+        // The loopback relay only speaks CONNECT, including for a plain HTTP origin.
+        curl_easy_setopt(easy, CURLOPT_HTTPPROXYTUNNEL, 1L);
+        // Its authentication is per request: a cached connection would keep the route reserved.
+        curl_easy_setopt(easy, CURLOPT_FORBID_REUSE, 1L);
+    }
+    curl_easy_setopt(easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+    curl_easy_setopt(easy, CURLOPT_HEADEROPT, CURLHEADER_SEPARATE);
     return easy;
 }
 
@@ -127,44 +107,141 @@ void Exchange::removeHeader(const std::string &name) {
 
 bool Exchange::start(CurlLoop &loop, CurlLoop::Done done) {
     curl_easy_setopt(easy, CURLOPT_HTTPHEADER, fields);
-    return loop.add(easy, std::move(done));
+    if (const auto shared = loop.share())
+        curl_easy_setopt(easy, CURLOPT_SHARE, shared);
+    attached = loop.add(easy, std::move(done));
+    return attached;
 }
 
 void Exchange::stop(CurlLoop &loop) {
-    if (easy)
+    if (easy && std::exchange(attached, false))
         loop.remove(easy);
-    release();
+    curl_slist_free_all(std::exchange(fields, nullptr));
 }
 
 void Exchange::resume() {
     // Resume well below the pause mark so a slow reader does not toggle the transfer per chunk.
-    if (paused && easy && client->queued < policy.backlog / 4) {
+    if (!paused)
+        return;
+    if (easy && client->queued < policy.backlog / 4) {
         paused = false;
         curl_easy_pause(easy, CURLPAUSE_CONT);
     }
 }
 
-void Exchange::commit() {
+void Exchange::onResponseHead(int status, const Headers &headers) {
+    code = status;
+    response = headers;
+    ready = true;
+    const auto type = lower(header(response, "content-type"));
+    sse = type.starts_with("text/event-stream");
+    plain = type.find("json") != std::string::npos;
+    const auto encoding = lower(header(response, "content-encoding"));
+    raw = policy.mode == StreamMode::Passthrough || client->method == "HEAD" || code == 204 || code == 304 ||
+          (!encoding.empty() && encoding != "identity");
+    if (code >= 400)
+        error = "http_" + std::to_string(code);
+    else if (policy.inference && !raw && code >= 200 && code < 300 && !plain && !sse)
+        error = "content_type";
+    if (policy.holdRefusal && !client->sent && refusalStatus(code))
+        raw = false; // keep the refusal uncommitted so the relay can try the next candidate
+    if (raw || (policy.mode == StreamMode::Adaptive && !sse && !plain && error.empty())) {
+        if (!policy.holdHead)
+            commit();
+    }
+}
+
+DataFlow Exchange::feedData(std::string_view part) {
+    if (client->queued > policy.backlog) {
+        paused = true;
+        return DataFlow::Pause;
+    }
+    if (!ttfb)
+        ttfb = now() - sentAt;
+    if (!raw && sse && error.empty()) {
+        try {
+            events->feed(part);
+        } catch (const J::exception &) {
+            events->error = "invalid_sse";
+        }
+        error = events->error;
+        if (!error.empty())
+            return DataFlow::Abort;
+    }
+    if (client->sent) {
+        client->chunk(part);
+        return DataFlow::Ok;
+    }
+    if (held.size() + part.size() > policy.cap) {
+        error = "buffer_limit";
+        return DataFlow::Abort;
+    }
+    held.append(part);
+    if (policy.holdHead && raw && !held.empty())
+        commit();
+    if (error.empty() && policy.mode != StreamMode::Full) {
+        if (sse && (events->meaningful || (events->valid && held.size() >= policy.initial)))
+            commit();
+        else if (!sse && policy.mode == StreamMode::Initial && held.size() >= policy.initial)
+            commit();
+    }
+    return DataFlow::Ok;
+}
+
+void Exchange::commit(bool end) {
     if (client->sent)
         return;
     client->sent = true;
-    std::string head = "HTTP/1.1 " + std::to_string(code) +
-                       " Response\r\nConnection: close\r\nX-AnyDrip-Id: " + id + "\r\n";
+    const bool chunked = client->method != "HEAD" && code != 204 && code != 304;
+    std::string out;
+    out.reserve(256 + held.size() + 16);
+    out += "HTTP/1.1 ";
+    out += std::to_string(code);
+    out += " Response\r\nConnection: close\r\nX-AnyDrip-Id: ";
+    out += id;
+    out += "\r\n";
     const auto drop = hop(response);
     for (const auto &[name, value] : response) {
-        const auto key = lower(name);
-        if (!drop.contains(key) && key != "x-anydrip-id" &&
-            !(policy.dropCookies && (key == "set-cookie" || key == "set-cookie2")))
-            head += name + ": " + value + "\r\n";
+        if (!drop.contains(name) && !equalsLower(name, "x-anydrip-id") &&
+            !(policy.dropCookies && (equalsLower(name, "set-cookie") || equalsLower(name, "set-cookie2")))) {
+            out += name;
+            out += ": ";
+            out += value;
+            out += "\r\n";
+        }
     }
-    if (client->method != "HEAD" && code != 204 && code != 304)
-        head += "Transfer-Encoding: chunked\r\n";
-    else if (!header(response, "content-length").empty() && code != 204)
-        head += "Content-Length: " + header(response, "content-length") + "\r\n";
-    client->send(head + "\r\n");
-    if (!held.empty()) {
-        client->chunk(held);
-        held.clear();
+    if (chunked) {
+        out += "Transfer-Encoding: chunked\r\n";
+    } else if (const auto length = header(response, "content-length"); !length.empty() && code != 204) {
+        out += "Content-Length: ";
+        out += length;
+        out += "\r\n";
+    }
+    out += "\r\n";
+    if (chunked) {
+        if (!held.empty()) {
+            char size[24];
+            const auto result = std::to_chars(size, size + sizeof(size), held.size(), 16);
+            out.append(size, result.ptr);
+            out += "\r\n";
+            out += held;
+            out += "\r\n";
+        }
+        if (end)
+            out += "0\r\n\r\n";
+    } else if (!held.empty()) {
+        out += held;
+    }
+    held.clear();
+    client->send(std::move(out));
+    // Once the answer is committed the held buffer never grows again; return the unused part of
+    // the reservation so long streams do not keep a full response buffer charged to the budget.
+    if (budget && budgetReserved > 0) {
+        const Tick needed = Tick(client->body.size() + held.capacity());
+        if (needed < budgetReserved) {
+            budget->reserved -= budgetReserved - needed;
+            budgetReserved = needed;
+        }
     }
 }
 } // namespace anydrip

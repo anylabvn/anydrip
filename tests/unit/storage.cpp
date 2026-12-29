@@ -71,6 +71,84 @@ void eventsFilterPageAndExpire() {
     CHECK(db.events({{"limit", 1000}}).at("rows").size() < 2 + 64);
 }
 
+void eventsBatchFlushAndRollback() {
+    State state;
+    {
+        Database db(state.dir());
+        for (int i = 0; i < 150; ++i)
+            db.event({{"area", "input"}, {"seq", i}});
+        // A read writes whatever is still buffered first.
+        CHECK(db.events({{"limit", 1000}}).at("rows").size() == 150);
+        // A system event is durable at once: another connection sees it without a flush.
+        db.event({{"area", "system"}, {"event", "started"}});
+        {
+            Database other(state.dir());
+            CHECK(other.events({{"filter", {{"text", "started"}}}}).at("rows").size() == 1);
+        }
+        // Events written inside a rolled-back transaction are rolled back with it.
+        CHECK_THROWS(db.transaction([&] {
+            db.event({{"area", "input"}, {"marker", "rolled-back"}});
+            throw std::runtime_error("abort");
+        }));
+        CHECK(db.events({{"filter", {{"text", "rolled-back"}}}}).at("rows").empty());
+        // Events written inside a committed transaction are kept.
+        db.transaction([&] { db.event({{"area", "input"}, {"marker", "committed"}}); });
+        CHECK(db.events({{"filter", {{"text", "committed"}}}}).at("rows").size() == 1);
+        // Pending events are written when the database closes.
+        db.event({{"area", "input"}, {"marker", "last-words"}});
+    }
+    Database reopened(state.dir());
+    CHECK(reopened.events({{"filter", {{"text", "last-words"}}}}).at("rows").size() == 1);
+    CHECK(reopened.events({{"limit", 1000}}).at("rows").size() == 153);
+}
+
+void eventFieldExtraction() {
+    State state;
+    Database db(state.dir());
+    db.event({{"area", "output"}, {"level", "warn"}, {"trace", "t1"}, {"fleet", "f1"}, {"provider", "p1"},
+              {"proxy", ""}, {"endpoint", "http://e1"}, {"custom", "kept"}});
+    db.event({{"area", "input"}, {"level", 123}, {"endpoint", "http://e2"}, {"error", "boom"}});
+    db.event({{"area", "input"}, {"proxy", 42}, {"endpoint", "http://e3"}, {"status", 500}});
+    db.event({{"area", "input"}, {"proxy", "http://p4"}, {"endpoint", "http://e4"}, {"ok", false}});
+    db.event({{"area", "input"}, {"at", "bad"}, {"level", ""}, {"trace", "t5"}});
+    db.flush();
+    CHECK(db.events({{"filter", {{"proxy", "http://e1"}}}}).at("rows").empty());
+    CHECK(db.events({{"filter", {{"level", "warn"}}}}).at("rows").size() == 1);
+    CHECK(db.events({{"filter", {{"proxy", "http://e2"}, {"level", "error"}}}}).at("rows").size() == 1);
+    CHECK(db.events({{"filter", {{"proxy", "http://e3"}, {"level", "error"}}}}).at("rows").size() == 1);
+    CHECK(db.events({{"filter", {{"proxy", "http://p4"}, {"level", "error"}}}}).at("rows").size() == 1);
+    CHECK(db.events({{"filter", {{"proxy", "http://e4"}}}}).at("rows").empty());
+    const auto rows = db.events({{"filter", {{"trace", "t5"}}}}).at("rows");
+    CHECK(rows.size() == 1 && rows[0]["at"].get<Tick>() > 0 && rows[0]["level"] == "info");
+    const auto first = db.events({{"filter", {{"trace", "t1"}}}}).at("rows");
+    CHECK(first.size() == 1 && first[0]["area"] == "output" && first[0]["trace"] == "t1" &&
+          first[0]["fleet"] == "f1" && first[0]["provider"] == "p1" && first[0]["custom"] == "kept" &&
+          first[0]["proxy"] == "" && first[0]["endpoint"] == "http://e1");
+    db.transaction([&] { db.event({{"area", "system"}, {"trace", "t6"}, {"proxy", "http://p6"}}); });
+    CHECK(db.events({{"filter", {{"trace", "t6"}, {"proxy", "http://p6"}}}}).at("rows").size() == 1);
+}
+
+void walRecoversAfterCrash() {
+    State state, copy;
+    std::filesystem::create_directories(copy.path);
+    {
+        Database db(state.dir());
+        db.retention(1000, 0);
+        for (int i = 0; i < 100; ++i)
+            db.event({{"area", "input"}, {"seq", i}});
+        db.flush();
+        // Copy the database and its write-ahead log as a crash would leave them.
+        for (auto suffix : {"", "-wal", "-shm"}) {
+            const auto from = state.path / ("gateway.sqlite" + std::string(suffix));
+            if (std::filesystem::exists(from))
+                std::filesystem::copy_file(from, copy.path / ("gateway.sqlite" + std::string(suffix)),
+                                           std::filesystem::copy_options::overwrite_existing);
+        }
+    }
+    Database recovered(copy.dir());
+    CHECK(recovered.events({{"limit", 1000}}).at("rows").size() == 100);
+}
+
 void firstSchemaIsUpgraded() {
     State state;
     std::filesystem::create_directories(state.path);
@@ -123,6 +201,9 @@ void legacySettingsMigrateWithoutLoss() {
 int main() {
     keyValuesAndTransactions();
     eventsFilterPageAndExpire();
+    eventFieldExtraction();
+    eventsBatchFlushAndRollback();
+    walRecoversAfterCrash();
     firstSchemaIsUpgraded();
     legacySettingsMigrateWithoutLoss();
     std::cout << "storage ok" << std::endl;

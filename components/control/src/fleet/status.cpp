@@ -51,7 +51,7 @@ MemberView describe(const FleetState &fleetState, const Member &member, const St
     if (health.circuit == "paused")
         return {"auth",
                 {"auth_failed", "Dịch vụ AI từ chối khoá hoặc quyền (mã " + std::to_string(health.lastStatus) + ").",
-                 "Kiểm tra khoá trong " + key + " rồi bấm \"Thử lại ngay\".", true, 8}};
+                 fleet.noAuth() ? "Bấm \"Thử lại ngay\"." : "Kiểm tra khoá trong " + key + " rồi bấm \"Thử lại ngay\".", true, 8}};
     if (member.upstreamDown)
         return {"cooldown",
                 {"service_down",
@@ -141,7 +141,9 @@ J fleetStatus(const FleetState &state, const StatusFacts &facts, Tick at) {
                            {"lastOkAt", h.lastOkAt},
                            {"requests", h.requests},
                            {"failures", h.failures},
-                           {"p95Ms", nullptr}});
+                           {"failovers", 0},
+                           {"p95Ms", nullptr},
+                           {"ttfbP95Ms", nullptr}});
         if (view.reason.rank > top.rank)
             top = view.reason;
         if (!member.active())
@@ -161,7 +163,8 @@ J fleetStatus(const FleetState &state, const StatusFacts &facts, Tick at) {
             top = {code,
                    code == "rate_limit"
                        ? "Provider thay thế cũng bị dịch vụ AI báo gửi quá nhanh, nên nhóm provider đang dừng."
-                       : "Provider thay thế cũng bị dịch vụ AI từ chối khoá, nên nhóm provider đang dừng.",
+                       : state.fleet.noAuth() ? "Provider thay thế cũng bị dịch vụ AI từ chối, nên nhóm provider đang dừng."
+                                              : "Provider thay thế cũng bị dịch vụ AI từ chối khoá, nên nhóm provider đang dừng.",
                    "Kiểm tra khoá và hạn mức của dịch vụ AI rồi bấm \"Thử lại ngay\".", true, 11};
             refusedStop = true;
         }

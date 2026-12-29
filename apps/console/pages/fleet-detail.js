@@ -10,7 +10,7 @@ import { createMetric } from "../lib/cards.js";
 import { createPoolMap, advise } from "../lib/pool.js";
 import { store } from "../lib/store.js";
 import { draft } from "../config/draft.js";
-import { attempt, confirmAction } from "../lib/dialog.js";
+import { attempt, confirmAction, toast } from "../lib/dialog.js";
 import { configHref, eventsHref, hashFor } from "../shell/routes.js";
 
 const blank = { text: "\u00a0", title: "" };
@@ -47,15 +47,15 @@ function memberTable(onOpen) {
   return createTable({
     key: (row) => row.id, label: "Provider", empty: "Chưa có provider nào được tạo.", onOpen, rowClass: (row) => (row.pending ? "successor" : row.leaving ? "replaced" : ""),
     columns: [
-      { id: "name", label: "Provider", width: 140, get: (row) => ({ text: (row.pending ? "↳ " : "") + row.name, href: eventsHref({ provider: row.id }), title: "Xem sự kiện của " + row.name }), sort: (row) => row.name },
-      { id: "state", label: "Trạng thái", width: 124, get: (row) => badge("member", row.state), sort: (row) => label("member", row.state) },
-      { id: "replaces", label: "Thay cho", width: 76, get: (row) => (row.replaces ? eventsOf(row.replaces) : blank), sort: (row) => row.replaces },
-      { id: "proxy", label: "Proxy", width: 146, get: (row) => (row.proxy ? proxyCell(row.proxy) : { text: "Chưa có", tone: "muted" }), sort: (row) => row.proxy },
-      { id: "reason", label: "Lý do và việc cần làm", min: 200, wrap: true, get: (row) => (row.reason ? memberReason(row) : blank) },
-      { id: "next", label: "Thử lại", width: 96, num: true, get: (row) => retryCell(row.nextAttemptAt) },
-      { id: "requests", label: "Yêu cầu", width: 64, num: true, get: (row) => num(row.requests), sort: (row) => row.requests },
-      { id: "failures", label: "Lỗi", width: 42, num: true, get: (row) => ({ text: num(row.failures), tone: row.failures ? "error" : null }), sort: (row) => row.failures },
-      { id: "p95", wide: true, label: "p95", width: 70, num: true, get: (row) => ms(row.p95Ms), sort: (row) => row.p95Ms },
+      { id: "name", label: "Provider", width: 128, get: (row) => ({ text: (row.pending ? "↳ " : "") + row.name, href: eventsHref({ provider: row.id }), title: "Xem sự kiện của " + row.name }), sort: (row) => row.name },
+      { id: "state", label: "Trạng thái", width: 122, get: (row) => badge("member", row.state), sort: (row) => label("member", row.state) },
+      { id: "replaces", label: "Thay cho", width: 72, get: (row) => (row.replaces ? eventsOf(row.replaces) : blank), sort: (row) => row.replaces },
+      { id: "proxy", label: "Proxy", width: 136, get: (row) => (row.proxy ? proxyCell(row.proxy) : { text: "Chưa có", tone: "muted" }), sort: (row) => row.proxy },
+      { id: "reason", label: "Lý do và việc cần làm", min: 150, wrap: true, get: (row) => (row.reason ? memberReason(row) : blank) },
+      { id: "next", label: "Thử lại", width: 100, num: true, get: (row) => retryCell(row.nextAttemptAt), sort: (row) => row.nextAttemptAt },
+      { id: "requests", label: "Yêu cầu", width: 66, num: true, get: (row) => num(row.requests), sort: (row) => row.requests },
+      { id: "failures", label: "Lỗi", width: 38, num: true, get: (row) => ({ text: num(row.failures), tone: row.failures ? "error" : null }), sort: (row) => row.failures },
+      { id: "p95", wide: true, label: "p95", width: 60, num: true, get: (row) => ms(row.p95Ms), sort: (row) => row.p95Ms },
       { id: "ok", wide: true, label: "Chạy tốt lúc", width: 96, num: true, get: (row) => moment(row.lastOkAt), sort: (row) => row.lastOkAt },
       { id: "created", wide: true, label: "Tạo lúc", width: 96, num: true, get: (row) => ({ ...moment(row.createdAt), tone: null }), sort: (row) => row.createdAt },
     ],
@@ -78,7 +78,7 @@ function createInspector() {
       setText(why, [row.reason || label("member", row.state) + ".", row.action, row.reason && waitText(row.nextAttemptAt), nextStep[row.state]].filter(Boolean).join(" "));
       setText(client, row.clientId);
       setText(machine, row.machineId);
-      setText(created, "tạo lúc " + fullTime(row.createdAt) + ", chạy tốt lúc " + (fullTime(row.lastOkAt) || "chưa lần nào") + ", p95 " + (ms(row.p95Ms) || "chưa có") + (row.replaces ? ", thay cho " + shortId(row.replaces) : "") + ".");
+      setText(created, "tạo lúc " + fullTime(row.createdAt) + ", chạy tốt lúc " + (fullTime(row.lastOkAt) || "chưa lần nào") + ", p95 " + (ms(row.p95Ms) || "chưa có") + ", phản hồi đầu p95 " + (ms(row.ttfbP95Ms) || "chưa có") + ", đổi provider " + num(row.failovers || 0) + " lần" + (row.replaces ? ", thay cho " + shortId(row.replaces) : "") + ".");
     },
   };
 }
@@ -98,24 +98,40 @@ function replacementTable(nameOf) {
 
 export function createDetail(read, message) {
   let fleet = null;
-  const run = async (event, action, done) => { await attempt(event.currentTarget, () => api("fleets", { action, id: fleet.id }), done); read(); };
+  const run = async (event, action, done, undo = null) => {
+    const id = fleet.id;
+    const ok = await attempt(event.currentTarget, () => api("fleets", { action, id }), done, undo ? {
+      label: "Hoàn tác",
+      run: async () => {
+        await api("fleets", { action: undo, id });
+        toast(undo === "resume" ? "Đã chạy tiếp nhóm." : "Đã tạm dừng nhóm.");
+        read();
+      },
+    } : null);
+    read();
+    return ok;
+  };
   const title = h("h2"), state = h("b"), statePill = h("span", { class: "pill" }, state), reason = h("p", { class: "reason" });
-  const pause = button("Tạm dừng", (event) => run(event, fleet.enabled ? "pause" : "resume", fleet.enabled ? "Đã tạm dừng nhóm." : "Nhóm chạy tiếp."));
+  const pause = button("Tạm dừng", (event) => run(event, fleet.enabled ? "pause" : "resume", fleet.enabled ? "Đã tạm dừng nhóm." : "Nhóm chạy tiếp.", fleet.enabled ? "resume" : "pause"));
   const retry = button("Thử lại ngay", (event) => run(event, "retry", "Đang thử lại."), { title: "Bỏ thời gian chờ và lỗi cũ, làm lại từ đầu" });
   const edit = link("Sửa", "#fleets");
   edit.className = "button";
+  edit.title = "Mở form sửa nhóm";
   const remove = button("Xóa", async () => {
-    const agreed = await confirmAction("Xóa nhóm " + fleet.name, "Gỡ provider của nhóm khỏi 9Router và trả số proxy này về danh sách chung.", "Xóa nhóm");
+    const agreed = await confirmAction("Xóa nhóm " + fleet.name, "Xóa nhóm này và gỡ provider của nhóm khỏi 9Router?", "Xóa nhóm", true, {
+      details: ["Provider của nhóm bị gỡ khỏi 9Router.", "Proxy của nhóm trở về danh sách chung.", "Danh tính và lịch sử của từng provider trong nhóm sẽ mất."],
+      irreversible: true,
+    });
     if (!agreed || !(await attempt(remove, () => api("fleets", { action: "remove", id: fleet.id }), "Đã xóa nhóm."))) return;
     location.hash = "#fleets";
     read();
   });
   let chosen = "";
-  const phaseCard = createMetric("Trạng thái");
-  const poolCard = createMetric("Cỡ pool", "#optimize", { unit: "provider", bar: true });
-  const readyCard = createMetric("Sẵn sàng");
-  const proxyCard = createMetric("Proxy");
-  const routerCard = createMetric("Provider trong 9Router");
+  const phaseCard = createMetric("Trạng thái", null, { icon: "activity" });
+  const poolCard = createMetric("Cỡ pool", "#optimize", { unit: "provider", bar: true, icon: "fleets" });
+  const readyCard = createMetric("Sẵn sàng", null, { icon: "checkCircle" });
+  const proxyCard = createMetric("Proxy", null, { icon: "shield" });
+  const routerCard = createMetric("Provider trong 9Router", null, { icon: "router" });
   const statCards = h("div", { class: "stat-cards" }, phaseCard.node, poolCard.node, readyCard.node, proxyCard.node, routerCard.node);
   const poolMap = createPoolMap();
   const poolPane = pane("Pool provider", { links: [link("Phương án tối ưu", "#optimize")] }, poolMap.root);
@@ -133,17 +149,20 @@ export function createDetail(read, message) {
   const search = h("input", { type: "search", placeholder: "Tìm provider, proxy, lý do", "aria-label": "Tìm provider", oninput: () => showMembers() });
   const only = h("input", { type: "checkbox", onchange: () => showMembers() });
   const facts = h("p", { class: "note" });
+  const count = h("span", { class: "note" });
+  const fleetEvents = link("Sự kiện của nhóm", "#events");
   const content = h("div", { class: "fleet-detail" },
     h("header", null, title, statePill, h("div", { class: "pane-tools" }, retry, pause, edit, remove)), reason, facts, statCards, advice, poolPane,
-    h("div", { class: "toolbar" }, search, h("label", { class: "check" }, only, "Chỉ provider chưa sẵn sàng"), h("span", { class: "spacer" }), link("Cấu hình chung cho nhóm", configHref("fleet"))), members.root, inspector.root, history);
+    h("div", { class: "toolbar" }, search, h("label", { class: "check" }, only, "Chỉ provider chưa sẵn sàng"), h("span", { class: "spacer" }), count, fleetEvents, link("Cấu hình chung cho nhóm", configHref("fleet"))), members.root, inspector.root, history);
   const root = h("section", { class: "fleet-detail-page", "aria-label": "Chi tiết nhóm" }, message, content);
   function showMembers() {
     const words = fold(search.value).split(/\s+/).filter(Boolean);
     const list = arrange(fleet.members);
-    members.update(list.filter((row) => (!only.checked || row.state !== "ready") && words.every((word) => fold([row.name, proxyAddress(row.proxy), memberReason(row), row.clientId, row.machineId, row.id, row.replaces].join(" ")).includes(word))),
-      list.length ? "Không có provider nào khớp." : "Chưa có provider nào được tạo.");
+    const matching = list.filter((row) => (!only.checked || row.state !== "ready") && words.every((word) => fold([row.name, proxyAddress(row.proxy), memberReason(row), row.clientId, row.machineId, row.id, row.replaces].join(" ")).includes(word)));
+    members.update(matching, list.length ? "Không có provider nào khớp bộ lọc." : "Chưa có provider nào được tạo.", null, list.length ? { icon: "filter", title: "Không khớp bộ lọc" } : { icon: "fleets", title: "Chưa có provider nào" });
+    setText(count, matching.length + " / " + list.length + " provider");
     const row = list.find((item) => item.id === chosen) || list.find((item) => item.state !== "ready") || list[0];
-    members.select(row?.id);
+    members.select(row?.id, { scroll: !!chosen });
     inspector.update(row);
   }
   return {
@@ -168,11 +187,13 @@ export function createDetail(read, message) {
       readyCard.set(next.ready + " / " + next.desired, next.ready < next.desired ? "đang gấp" : "đủ theo thiết kế", next.ready < next.desired ? "warn" : "ok");
       proxyCard.set(direct ? "Không cần" : withProxy + " / " + next.desired, direct ? "chế độ không proxy" : "", withProxy < next.desired && !direct ? "warn" : "ok");
       routerCard.set(next.provider.registered ? "Đã tạo" : "Chưa tạo", "", next.provider.registered ? "ok" : "warn");
-      setText(facts, "Provider " + next.provider.name + " tới " + next.provider.baseUrl + ", " + (next.upstream.models.length ? "mô hình " + next.upstream.models.join(", ") : "chưa chọn mô hình") + ". " + label("proxyMode", next.proxy.mode) + ".");
+      const traffic = next.traffic;
+      setText(facts, "Provider " + next.provider.name + " tới " + next.provider.baseUrl + ", " + (next.upstream.models.length ? "mô hình " + next.upstream.models.join(", ") : "chưa chọn mô hình") + ". " + label("proxyMode", next.proxy.mode) + "." + (traffic ? " " + num(traffic.requests) + " yêu cầu, " + num(traffic.failovers) + " lần đổi provider, " + num(traffic.switches) + " lần gửi lại." : ""));
       pause.textContent = next.enabled ? "Tạm dừng" : "Chạy tiếp";
       for (const control of [pause, retry, remove]) control.disabled = next.removing;
       if (!next.enabled) retry.disabled = true;
       edit.setAttribute("href", hashFor("fleets", [next.id, "edit"]));
+      fleetEvents.setAttribute("href", eventsHref({ fleet: next.id }));
       history.hidden = !next.replacements?.length;
       replaced.update([...(next.replacements || [])].reverse());
       poolMap.update([next]);
@@ -185,9 +206,18 @@ export function createDetail(read, message) {
         advice.className = "advice-line tone-" + plan.tone;
         adviceButton.hidden = plan.suggested === plan.current;
         adviceButton.textContent = "Đặt cỡ pool " + plan.suggested;
+        adviceButton.title = "Lưu ngay cỡ pool " + plan.suggested + " cho nhóm này";
         adviceButton.onclick = async (event) => {
+          const before = next.desired;
           const body = { id: next.id, name: next.name, enabled: next.enabled, count: plan.suggested, upstream: next.upstream, proxy: next.proxy, identity: next.identity, recovery: next.recovery };
-          await attempt(event.currentTarget, () => api("fleets", { action: "save", fleet: body }), "Đã đặt cỡ pool " + plan.suggested + ".");
+          await attempt(event.currentTarget, () => api("fleets", { action: "save", fleet: body }), "Đã đặt cỡ pool " + plan.suggested + ".", before !== plan.suggested ? {
+            label: "Hoàn tác",
+            run: async () => {
+              await api("fleets", { action: "save", fleet: { ...body, count: before } });
+              toast("Đã trả cỡ pool " + before + " cho nhóm " + next.name + ".");
+              read();
+            },
+          } : null);
           read();
         };
       }

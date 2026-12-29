@@ -23,6 +23,10 @@ void Server::configure(HttpLimits bounds) { limits = std::make_shared<const Http
 void Server::accept() {
     acceptor.async_accept([this](auto e, tcp::socket s) {
         if (!e && *count < connections) {
+            // A response is written in a few small pieces; without this, Nagle waits for the peer's
+            // delayed ACK between them and a loopback answer can stall for hundreds of milliseconds.
+            asio::error_code ignored;
+            s.set_option(tcp::no_delay(true), ignored);
             ++*count;
             Peer c(new Client(std::move(s), limits), [counter = count](Client *p) {
                 --*counter;

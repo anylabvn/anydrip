@@ -13,5 +13,11 @@ export function withSpin(input, { min = -Infinity, max = Infinity, step = 1 } = 
   const down = h("button", { type: "button", tabindex: "-1", "aria-label": "Giảm", title: "Giảm (giữ Shift để giảm nhanh)" }, "▼");
   up.addEventListener("click", (event) => bump(1, event.shiftKey));
   down.addEventListener("click", (event) => bump(-1, event.shiftKey));
+  // Arrow keys step the value from the keyboard, matching the spin buttons (Shift steps ten times).
+  input.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    bump(event.key === "ArrowUp" ? 1 : -1, event.shiftKey);
+  });
   return h("span", { class: "spin" + (input.classList.contains("short") ? " short" : "") }, input, h("span", { class: "spin-buttons" }, up, down));
 }

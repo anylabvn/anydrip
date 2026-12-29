@@ -6,20 +6,26 @@ namespace anydrip {
 // Borrows a cached prepared statement and leaves it reset for the next caller.
 class Database::Statement {
   public:
-    Statement(Database &owner, const std::string &query) {
-        auto &slot = owner.prepared[query];
-        if (!slot)
-            require(sqlite3_prepare_v3(owner.db, query.c_str(), -1, SQLITE_PREPARE_PERSISTENT,
+    Statement(Database &owner, std::string_view query) {
+        auto it = owner.prepared.find(query);
+        if (it == owner.prepared.end()) {
+            sqlite3_stmt *slot = nullptr;
+            require(sqlite3_prepare_v3(owner.db, query.data(), int(query.size()), SQLITE_PREPARE_PERSISTENT,
                                        &slot, nullptr) == SQLITE_OK,
                     "State error");
-        handle = slot;
+            it = owner.prepared.emplace(std::string(query), slot).first;
+        }
+        handle = it->second;
     }
-    ~Statement() {
-        sqlite3_reset(handle);
-        sqlite3_clear_bindings(handle);
-    }
+    ~Statement() { reset(); }
     Statement(const Statement &) = delete;
     Statement &operator=(const Statement &) = delete;
+
+    void reset() {
+        sqlite3_reset(handle);
+        sqlite3_clear_bindings(handle);
+        bound = 0;
+    }
 
     Statement &text(const std::string &value) {
         require(sqlite3_bind_text(handle, ++bound, value.c_str(), int(value.size()),

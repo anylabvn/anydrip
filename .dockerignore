@@ -1,0 +1,16 @@
+.git
+.gitignore
+out
+state
+node_modules
+apps/launcher
+apps/supervisor
+tests
+docs
+plans
+scripts
+*.exe
+*.log
+*.sqlite
+*.sqlite-*
+*.tmp

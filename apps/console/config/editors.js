@@ -7,15 +7,6 @@ const toNumber = (text) => (/^-?\d+$/.test(text.trim()) ? Number(text) : text);
 
 function integerEditor(spec, input) {
   const node = h("input", { type: "text", inputmode: "numeric", class: "num", autocomplete: "off", oninput: () => input(toNumber(node.value)) });
-  node.addEventListener("keydown", (event) => {
-    const direction = { ArrowUp: 1, ArrowDown: -1 }[event.key];
-    const value = toNumber(node.value);
-    if (!direction || typeof value !== "number") return;
-    event.preventDefault();
-    const next = Math.min(spec.max ?? Infinity, Math.max(spec.min ?? -Infinity, value + direction * (event.shiftKey ? 10 : 1)));
-    node.value = next;
-    input(next);
-  });
   return { node: withSpin(node, { min: spec.min ?? -Infinity, max: spec.max ?? Infinity, step: 1 }), focus: node, show: (value) => { if (toNumber(node.value) !== value) node.value = value ?? ""; } };
 }
 function textEditor(spec, input) {

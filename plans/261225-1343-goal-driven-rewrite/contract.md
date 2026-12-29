@@ -76,7 +76,7 @@ configure (`InputConfig`, `OutputConfig`, `SupplyConfig`, ...), each defined in 
      "count":5,
      "name":"...",  // provider name in 9Router and model prefix for clients
      "upstream":{"kind":"openai-compatible|anthropic-compatible","apiType":"chat|responses",
-                 "baseUrl","keyEnv":"ANYDRIP_KEY_X or ANYDRIP_KEY_X_{n}","models":[]},
+                 "baseUrl","keyEnv":"ANYDRIP_KEY_X or ANYDRIP_KEY_X_{n}, or empty when the service needs no credential","models":[]},
      "proxy":{"mode":"exclusive|sticky|round-robin|random|direct","protocols":[]},
      "identity":{"clientHeader","machineHeader","userAgent"},
      "recovery":{...overrides of fleet.* defaults}}
@@ -197,10 +197,14 @@ everything after it:
 
 - Pick an eligible member (proxy retained, healthy, within its limits). Try it; on connect failure, reset, a
   body that breaks before anything reached the client, or a proxy timeout, cut it early and try the next
-  member inside the same request, up to `output.maxAttempts` and within `output.setupBudgetMs` per attempt.
+  member inside the same request, up to `output.candidatesPerRequest` and within `output.setupBudgetMs` per attempt.
 - Early cut: a proxy that has not answered its CONNECT within `output.connectMs`, or whose first byte has
   not arrived before the request's own timeout, is abandoned, its route retired and the request continues
   elsewhere. Its outcome is recorded against the member, never against the client or 9Router.
+- A refusal (401/403/429) from a completed exchange is the member's verdict, not a proxy failure: while no
+  byte has reached 9Router, the relay records it against that member and tries the next candidate, up to
+  `output.candidatesPerRequest`. Only when every candidate is refused does 9Router get the last refusal's
+  status, body and `Retry-After` verbatim.
 - Identity is applied per member, always: `identity.clientHeader: <clientId>`, `identity.machineHeader:
   <machineId>`, `userAgent`, plus the upstream credential for that member. A request is one member from
   start to finish; no header is ever mixed from two members, and no member's identity is reused after it is

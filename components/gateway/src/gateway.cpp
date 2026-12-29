@@ -47,9 +47,16 @@ struct Gateway::State {
     J point() {
         const auto sample = std::exchange(step, {});
         const auto latency = sample.latency.json();
+        const auto ttfb = sample.ttfb.json();
+        const auto deadtime = sample.deadtime.json();
         return {{"t", epoch()}, {"inRps", double(sample.inbound) / stepSec},
                 {"outRps", double(sample.outbound) / stepSec}, {"active", input.active()},
-                {"queued", input.queued()}, {"errors", sample.errors}, {"p95Ms", latency["p95Ms"]},
+                {"queued", input.queued()}, {"peakActive", sample.peakActive},
+                {"peakQueued", sample.peakQueued}, {"errors", sample.errors},
+                {"p95Ms", latency["p95Ms"]}, {"ttfbP95Ms", ttfb["p95Ms"]},
+                {"deadtimeP95Ms", deadtime["p95Ms"]}, {"failovers", sample.failovers},
+                {"switches", sample.switches}, {"breakerTrips", sample.breakerTrips},
+                {"retried", sample.retried},
                 {"usable", usable ? J(usable()) : J(nullptr)}};
     }
 
@@ -97,9 +104,10 @@ Correlation Gateway::forward(Peer client, OutputTarget target, OutputDone done) 
     return correlation;
 }
 
-void Gateway::reject(Peer client, const OutputTarget &target, const std::string &reason, int status, Tick retryMs) {
+void Gateway::reject(Peer client, const OutputTarget &target, const std::string &reason, int status, Tick retryMs,
+                     OutputDone done) {
     const auto correlation = state->correlate(*client, target.inputModels);
-    state->output.reject(std::move(client), target, reason, status, retryMs, correlation);
+    state->output.reject(std::move(client), target, reason, status, retryMs, correlation, std::move(done));
 }
 
 void Gateway::route(const std::string &requestId, const std::string &proxy) {

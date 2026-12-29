@@ -123,7 +123,18 @@ void Client::read() {
 void Client::flushEnd() {
     asio::error_code ec;
     socket.shutdown(tcp::socket::shutdown_send, ec);
-    expire(lingerSec);
+    // Release the connection slot as soon as the peer has read the answer and closed, instead of
+    // holding it for the whole linger period; the timer still bounds a peer that never closes.
+    auto self = shared_from_this();
+    timer.expires_after(std::chrono::seconds(lingerSec));
+    timer.async_wait([self](auto error) {
+        if (!error)
+            self->close();
+    });
+    socket.async_read_some(asio::buffer(buf), [self](auto error, std::size_t) {
+        if (error != asio::error::operation_aborted)
+            self->close();
+    });
     if (finished)
         std::exchange(finished, {})();
 }
@@ -149,6 +160,10 @@ void Client::send(std::string s) {
     if (closed || s.empty())
         return;
     queued += s.size();
+    if (out.size() > 1) {
+        out.back() += s;
+        return;
+    }
     out.emplace_back(std::move(s));
     if (out.size() == 1)
         write();
@@ -181,10 +196,27 @@ void Client::fail(int status, std::string err, std::string id) {
 }
 
 void Client::chunk(std::string_view s) {
-    if (s.empty())
+    if (s.empty() || closed)
         return;
-    std::ostringstream h;
-    h << std::hex << s.size() << "\r\n";
-    send(h.str() + std::string(s) + "\r\n");
+    char head[24];
+    const auto result = std::to_chars(head, head + sizeof(head), s.size(), 16);
+    const std::size_t headSize = std::size_t(result.ptr - head);
+    if (out.size() > 1) {
+        auto &back = out.back();
+        back.reserve(back.size() + headSize + 4 + s.size());
+        back.append(head, headSize);
+        back.append("\r\n");
+        back.append(s);
+        back.append("\r\n");
+        queued += headSize + 4 + s.size();
+        return;
+    }
+    std::string frame;
+    frame.reserve(headSize + 4 + s.size());
+    frame.append(head, headSize);
+    frame.append("\r\n");
+    frame.append(s);
+    frame.append("\r\n");
+    send(std::move(frame));
 }
 } // namespace anydrip

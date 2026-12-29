@@ -19,6 +19,7 @@ SupplyConfig SupplyConfig::from(const Settings &settings, const std::string &pro
     c.policy.quarantineAfter = settings.integer("proxy.failuresToDisable");
     c.policy.recoveryWins = settings.integer("proxy.passesToRestore");
     c.probeUrl = probeOverride.empty() ? settings.text("proxy.checkUrl") : probeOverride;
+    c.checkProvider = settings.flag("proxy.checkProvider");
     c.reserve = settings.integer("proxy.reserve");
     c.checkConcurrency = settings.integer("proxy.checkConcurrency");
     c.checkBatch = settings.integer("proxy.checkBatch");

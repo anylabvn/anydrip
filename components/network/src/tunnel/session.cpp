@@ -55,7 +55,7 @@ void ProxyRelay::State::resolvedSession(std::uint64_t id, std::uint64_t revision
         return;
     const auto s = it->second;
     if (!accept(lease))
-        return reject(s, "lease_rejected", 407);
+        return reject(s, lease.denied.empty() ? "lease_rejected" : lease.denied, 407);
     if (now() >= s->deadline)
         return reject(s, "setup_timeout");
     if (!final) {
@@ -72,15 +72,22 @@ void ProxyRelay::State::resolvedSession(std::uint64_t id, std::uint64_t revision
         return reject(s, "lease_changed");
     if (lease.preferred != s->lease.preferred) {
         // A fresh lease can select a different route while setup is pending. Restart selection
-        // before any application bytes or CONNECT success.
-        s->winner = 0;
-        s->validating = false;
-        const auto candidates = std::exchange(s->candidates, {});
-        for (const auto tid : candidates)
-            closeTunnel(tid, "lease_changed");
-        s->tried.clear();
-        s->lease = std::move(lease);
-        return launch(s);
+        // before any application bytes or CONNECT success, unless the old preferred is still
+        // allowed: a rotating lease (fleet-level CONNECT) changes preferred per resolve, and
+        // restarting on that would loop until the setup deadline.
+        const bool oldPreferredAllowed =
+            std::find(lease.routes.begin(), lease.routes.end(), s->lease.preferred) != lease.routes.end() &&
+            routes.allowed(lease, s->lease.preferred);
+        if (!oldPreferredAllowed) {
+            s->winner = 0;
+            s->validating = false;
+            const auto candidates = std::exchange(s->candidates, {});
+            for (const auto tid : candidates)
+                closeTunnel(tid, "lease_changed");
+            s->tried.clear();
+            s->lease = std::move(lease);
+            return launch(s);
+        }
     }
     s->lease = std::move(lease);
     winner->second->lease = s->lease;
@@ -91,7 +98,11 @@ void ProxyRelay::State::resolvedSession(std::uint64_t id, std::uint64_t revision
 void ProxyRelay::State::reject(const std::shared_ptr<Session> &s, const std::string &error, int status) {
     const auto client = s->client;
     const auto elapsed = now() - s->start;
-    emit("tunnel_rejected", s->lease, {}, s->authority, elapsed, error);
+    // Every route was already paused before this request dialed anything: that is another
+    // consecutive failure of the route it preferred, so the fleet's own threshold can act on it
+    // instead of waiting out the pause. A request that did dial keeps its blame on route_failed.
+    const auto blamed = error == "routes_unavailable" && s->attempted.empty() ? s->lease.preferred : std::string();
+    emit("tunnel_rejected", s->lease, blamed, s->authority, elapsed, error);
     span("connect", s->lease, {}, elapsed, error, s->attempted.size());
     ++metrics.rejected;
     metrics.rejections.add(error);

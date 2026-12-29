@@ -1,4 +1,4 @@
-import { h } from "../lib/dom.js";
+import { h, setText } from "../lib/dom.js";
 import { patchCell } from "../lib/cell.js";
 import { clock, num, rate, span } from "../lib/format.js";
 
@@ -7,22 +7,22 @@ function led(tone) {
 }
 
 const cells = [
-  ["", "#system", ({ connected, readAt }) => connected
+  ["", "#system", "Kết nối tới AnyDrip · mở Ứng dụng và 9Router", ({ connected, readAt }) => connected
     ? { text: "Đã kết nối", tone: "ok", title: "Số liệu lúc " + clock(readAt) }
     : { text: connected === null ? "Đang kết nối" : "Mất kết nối", tone: connected === null ? "muted" : "error" }],
-  ["Proxy", "#supply", ({ snapshot }) => {
+  ["Proxy", "#supply", "Proxy dùng được trên nhu cầu · mở Cung cấp proxy", ({ snapshot }) => {
     const supply = snapshot?.supply;
     if (!supply) return null;
     return { text: num(supply.usable) + " / cần " + num(supply.demand), tone: supply.deficit > 0 ? "warn" : "ok" };
   }],
-  ["Nhóm đủ", "#fleets", ({ snapshot }) => {
+  ["Nhóm đủ", "#fleets", "Nhóm provider đang đủ trên tổng số nhóm đang bật · mở Nhóm provider", ({ snapshot }) => {
     const fleets = snapshot?.fleets?.filter((fleet) => fleet.phase !== "paused");
     if (!fleets) return null;
     const ready = fleets.filter((fleet) => fleet.phase === "ready").length;
     const blocked = fleets.some((fleet) => fleet.phase === "blocked");
     return { text: ready + " / " + fleets.length, tone: blocked ? "error" : ready < fleets.length ? "warn" : "ok" };
   }],
-  ["Pool", "#optimize", ({ snapshot }) => {
+  ["Pool", "#optimize", "Provider sẵn sàng trên cỡ pool · mở Phương án tối ưu", ({ snapshot }) => {
     const fleets = snapshot?.fleets;
     if (!fleets) return null;
     const ready = fleets.reduce((sum, fleet) => sum + (fleet.ready || 0), 0);
@@ -31,9 +31,9 @@ const cells = [
   }],
 ];
 const boxes = [
-  ["Vào", ({ snapshot }) => perSecond(snapshot, "inRps")],
-  ["Ra", ({ snapshot }) => perSecond(snapshot, "outRps")],
-  ["Lỗi", ({ snapshot }) => {
+  ["Vào", "Yêu cầu vào mỗi giây", ({ snapshot }) => perSecond(snapshot, "inRps")],
+  ["Ra", "Yêu cầu ra mỗi giây", ({ snapshot }) => perSecond(snapshot, "outRps")],
+  ["Lỗi", "Số yêu cầu lỗi trong cửa sổ gần nhất", ({ snapshot }) => {
     const points = snapshot?.series?.points;
     if (!points?.length) return null;
     const count = points.reduce((sum, point) => sum + (point.errors || 0), 0);
@@ -53,16 +53,17 @@ export function routerState(router) {
 }
 
 export function createStatusBar(root) {
-  const cellsBuilt = cells.map(([name, href, get]) => {
+  const stamp = h("small", { class: "stamp", hidden: true });
+  const cellsBuilt = cells.map(([name, href, hint, get], index) => {
     const value = h("b");
     const light = led();
-    return { get, value, light, node: h("a", { href }, light, name ? h("span", null, name) : null, value) };
+    return { get, value, light, hint, node: h("a", { href, title: hint }, light, name ? h("span", null, name) : null, value, index === 0 ? stamp : null) };
   });
-  const boxesBuilt = boxes.map(([name, get]) => {
+  const boxesBuilt = boxes.map(([name, hint, get]) => {
     const value = h("b");
-    return { get, value, node: h("span", { class: "box" }, h("span", null, name), value) };
+    return { get, value, node: h("span", { class: "box", title: hint }, h("span", null, name), value) };
   });
-  const pending = h("a", { href: "#config?view=changed", class: "pending", hidden: true });
+  const pending = h("a", { href: "#config?view=changed", class: "pending", title: "Xem các thông số chưa ghi", hidden: true });
   root.replaceChildren(...cellsBuilt.map((cell) => cell.node), pending, h("span", { class: "spacer" }), ...boxesBuilt.map((box) => box.node));
 
   return function update(store, changes) {
@@ -71,9 +72,14 @@ export function createStatusBar(root) {
       const spec = cell.get(store);
       patchCell(cell.value, spec);
       cell.light.className = "led " + (spec?.tone || "");
+      cell.node.title = spec?.title ? spec.title + " · " + cell.hint : cell.hint;
     }
+    const fresh = store.connected === true && store.readAt;
+    stamp.hidden = !fresh;
+    if (fresh) setText(stamp, clock(store.readAt));
     for (const box of boxesBuilt) patchCell(box.value, box.get(store));
     pending.hidden = !changes;
+    pending.dataset.count = String(changes);
     pending.textContent = changes + " thông số chưa ghi";
   };
 }

@@ -55,6 +55,13 @@ struct Router9 {
         case Kind::UpdateConnection: update(state.connections, action.id, body); break;
         case Kind::DeleteConnection: erase(state.connections, action.id); break;
         case Kind::DeleteNode: erase(state.nodes, action.id); break;
+        case Kind::CreateProxyPool: create(state.proxyPools, body); break;
+        case Kind::UpdateProxyPool: update(state.proxyPools, action.id, body); break;
+        case Kind::DeleteProxyPool: erase(state.proxyPools, action.id); break;
+        case Kind::UpdateSettings:
+            for (auto it = body.begin(); it != body.end(); ++it)
+                state.settings[it.key()] = it.value();
+            break;
         }
     }
 };
@@ -91,6 +98,8 @@ struct World {
         for (auto &[id, state] : fleets) {
             if (const auto seen = result.observed.find(id); seen != result.observed.end())
                 std::tie(state.nodeId, state.connectionId) = seen->second;
+            if (const auto pool = result.proxyPools.find(id); pool != result.proxyPools.end())
+                state.proxyPoolId = pool->second;
             std::erase_if(state.members, [](const Member &m) { return m.retiring; });
         }
         return result;

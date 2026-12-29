@@ -47,6 +47,7 @@ struct FleetState {
     std::vector<Member> members;
     std::string credential;      // relay credential 9Router presents to the fleet's bridge
     std::string nodeId, connectionId; // the fleet's single provider in 9Router
+    std::string proxyPoolId;     // the fleet's proxy pool for a built-in provider
     bool removing = false;
     int revision = 0; // bumps on every user change; invalidates leases and warm tunnels
     J replacements = J::array(); // [{at,oldId,newId,reason}], newest last

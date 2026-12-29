@@ -10,9 +10,14 @@ bool bindProxies(std::map<std::string, FleetState> &fleets, const std::vector<Pr
                  const FleetDefaults &defaults);
 // Proxies the fleets need, without reserve.
 int proxyNeed(const std::map<std::string, FleetState> &fleets);
-// Usable proxies a member may use per request, its own binding first.
+// Usable proxies a member may use per request, its own binding first. `index` maps url to the
+// same view as `proxies`, so a bound member's single route is found without scanning the pool.
 std::vector<std::string> routesFor(const std::map<std::string, FleetState> &fleets, const FleetState &fleet,
-                                   const Member &member, const std::vector<ProxyView> &proxies);
+                                   const Member &member, const std::vector<ProxyView> &proxies,
+                                   const std::map<std::string, const ProxyView *> *index = nullptr);
+// routesFor for every member, built in one pass over the inventory (member id -> routes).
+std::map<std::string, std::vector<std::string>> allRoutes(const std::map<std::string, FleetState> &fleets,
+                                                          const std::vector<ProxyView> &proxies);
 
 // What a direct call to proxy.checkUrl showed, with no proxy and no fleet traffic.
 enum class CheckAddress { Unknown, Reachable, Unreachable };

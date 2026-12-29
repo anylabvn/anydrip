@@ -34,6 +34,7 @@ struct Fleet {
     std::string clientHeader, machineHeader, userAgent;
     J recoveryOverrides = J::object();
 
+    bool noAuth() const { return keyEnv.empty(); } // the AI service needs no upstream credential
     bool direct() const { return proxyMode == "direct"; }
     bool exclusive() const { return proxyMode == "exclusive"; }
     bool perRequest() const { return proxyMode == "round-robin" || proxyMode == "random"; }
@@ -45,6 +46,9 @@ struct Fleet {
 Fleet parseFleet(const J &body, const FleetDefaults &defaults);
 // Cross-fleet rules: unique names.
 void checkAgainst(const Fleet &fleet, const std::vector<const Fleet *> &others);
+// A member must reach the AI service, never this app's own 9Router or bridge.
+void checkUpstream(const Fleet &fleet, const std::string &routerUrl, const std::string &bridgeBase,
+                   const std::string &inputUrl = "");
 std::string memberKeyEnv(const Fleet &fleet, int index);
 std::string upstreamAuthority(const std::string &baseUrl); // "host:port", empty when invalid
 } // namespace anydrip

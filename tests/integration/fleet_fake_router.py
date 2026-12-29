@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
 import providers as P
 from provider_fixtures import HOST, KEY, expect, request, until, url
 
+MODEL = P.MODEL
+
 
 class ListSource(BaseHTTPRequestHandler):
     """One loopback proxy list. The test sets `body` to the lines it wants listed."""
@@ -96,17 +98,20 @@ def model_listing(t, fleet):
                       for e in proxy.seen[starts[url(proxy)]:])]
     expect(not carried, f"the listing needs no proxy, got {carried}")
     credential = t.stored("fleet:" + fleet["id"])["credential"]
-    status, raw, _ = request(t.admin, f"/bridge/{fleet['id']}/v1/models", None,
-                             {"Authorization": "Bearer " + credential, "X-AnyDrip-Probe": member["id"]}, method="GET")
+    probe_body = json.dumps({"model": MODEL, "max_tokens": 8, "stream": False,
+                             "messages": [{"role": "user", "content": "ping"}]}).encode()
+    status, raw, _ = request(t.admin, f"/bridge/{fleet['id']}/v1/chat/completions", probe_body,
+                             {"Content-Type": "application/json", "Authorization": "Bearer " + credential,
+                              "X-AnyDrip-Probe": member["id"]}, method="POST")
     expect(status == 200, f"the probe answers through the bridge: {status} {raw[:200]!r}")
-    listing = [e for e in t.upstream.seen[before:] if e["method"] == "GET" and e["path"].endswith("/models")]
+    listing = [e for e in t.upstream.seen[before:] if e["method"] == "POST" and e["path"].endswith("/chat/completions")]
     expect(len(listing) == 1, f"the probe reached the provider exactly once, got {len(listing)}")
     seen = listing[0]["headers"]
     expect(seen.get("x-anydrip-client-id") == member["clientId"] and
            seen.get("x-anydrip-machine-id") == member["machineId"], "the probe carried the member identity")
     expect(seen.get("authorization") == "Bearer " + KEY, "the probe carried the provider key")
     carried = [url(proxy) for proxy in t.proxies
-               if any(e["method"] == "GET" and e["path"].endswith("/models")
+               if any(e["method"] == "POST" and e["path"].endswith("/chat/completions")
                       for e in proxy.seen[starts[url(proxy)]:])]
     expect(carried == [member["proxy"]], f"the probe used only the member's own proxy, got {carried}")
     print("model listing: the bridge answers the fleet's models; the probe proves the path through the member proxy",
@@ -164,7 +169,7 @@ def replaced_in_place(t, fleet):
 
 def stalled_not_rotated(t, fleet):
     """A refusal is an upstream answer: the member pauses with a reason, the pool keeps serving,
-    and an auth refusal is replaced with a new identity while a rate limit waits its window out."""
+    and the refused identity is replaced whole with a new identity and proxy."""
     for index, (status, code) in enumerate(((401, "auth"), (429, "rate_limit"))):
         member = t.fleet()["members"][index]
         before = {m["id"]: (m["clientId"], m["proxy"]) for m in t.fleet()["members"]}
@@ -177,7 +182,8 @@ def stalled_not_rotated(t, fleet):
             seen.clear()
             seen.update(t.fleet())
             row = next((m for m in seen["members"] if m["id"] == member["id"]), None)
-            return row and row["reasonCode"] == code and seen
+            return ((row and row["reasonCode"] == code) or
+                    any(r["oldId"] == member["id"] for r in seen["replacements"])) and seen
         until(stalled, 30)
         expect(t.call(fleet)[0] == 200, f"{status} on one member never takes the pool down")
         current = t.fleet()
@@ -187,22 +193,17 @@ def stalled_not_rotated(t, fleet):
             row = next(m for m in current["members"] if m["id"] == key)
             expect((row["clientId"], row["proxy"]) == (client, proxy),
                    f"{status} leaves every other member untouched")
-        if code == "auth":
-            replaced = until(lambda: any(r["oldId"] == member["id"] for r in t.fleet()["replacements"]), 60)
-            successor = until(lambda: next((m for m in t.fleet()["members"]
-                                            if m["replaces"] == member["id"] and not m.get("standby")), None), 60)
-            expect(successor["clientId"] != member["clientId"] and successor["proxy"] != member["proxy"],
-                   "an auth refusal is replaced with its own identity and proxy")
-            expect(len(t.fleet()["members"]) == 5, "the pool keeps its size across the replacement")
-        else:
-            time.sleep(6)  # several reconcile passes
-            current = t.fleet()
-            expect(not any(r["oldId"] == member["id"] for r in current["replacements"]),
-                   "a rate-limited member waits out its window instead of being replaced")
+        replaced = until(lambda: any(r["oldId"] == member["id"] for r in t.fleet()["replacements"]), 60)
+        successor = until(lambda: next((m for m in t.fleet()["members"]
+                                        if m["replaces"] == member["id"] and not m.get("standby")), None), 60)
+        expect(successor["clientId"] != member["clientId"] and successor["proxy"] != member["proxy"],
+               f"a {code} refusal is replaced with its own identity and proxy")
+        expect(len(t.fleet()["members"]) == 5, "the pool keeps its size across the replacement")
+        current = t.fleet()
         expect(len(current["replacements"]) >= recorded, "replacements are only ever appended")
         P.ctl(t.admin, "fleets", action="retry", id=current["id"])
         t.await_phase("ready", 5, seconds=60)
-    print("401 replaces the refused identity; 429 waits its window; the pool keeps serving", flush=True)
+    print("401 and 429 replace the refused identity; the pool keeps serving", flush=True)
 
 
 def run(exe):

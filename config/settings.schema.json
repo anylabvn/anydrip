@@ -256,6 +256,30 @@
       "legacy": "waitMs"
     },
     {
+      "key": "input.preemptOnFull",
+      "group": "input.queue",
+      "type": "boolean",
+      "default": true,
+      "label": "Ưu tiên cao được chen hàng",
+      "description": "Khi hàng đợi đầy, yêu cầu có ưu tiên cao hơn được nhận và đẩy yêu cầu ưu tiên thấp nhất đang chờ ra (trả lỗi 503). Tắt để từ chối mọi yêu cầu mới khi hàng đợi đầy.",
+      "advanced": false,
+      "restart": false
+    },
+    {
+      "key": "input.shedAfterMs",
+      "group": "input.queue",
+      "type": "integer",
+      "default": 0,
+      "min": 0,
+      "max": 600000,
+      "unit": "ms",
+      "label": "Giảm tải khi hàng đợi chờ lâu",
+      "description": "Khi yêu cầu cũ nhất đã chờ ít nhất chừng này, yêu cầu mới không có ưu tiên riêng (mức 0) bị từ chối ngay kèm Retry-After để giữ chỗ cho yêu cầu ưu tiên cao. Tăng nếu không muốn từ chối sớm.",
+      "zero": "Không giảm tải.",
+      "advanced": true,
+      "restart": false
+    },
+    {
       "key": "input.deadlineMs",
       "group": "input.queue",
       "type": "integer",
@@ -587,6 +611,19 @@
       "restart": false
     },
     {
+      "key": "router.firstByteTimeoutSec",
+      "group": "router.connection",
+      "type": "integer",
+      "default": 60,
+      "min": 1,
+      "max": 3600,
+      "unit": "giây",
+      "label": "Thời gian chờ byte đầu tiên từ dịch vụ AI",
+      "description": "Một member phải gửi được byte nội dung đầu tiên trong khoảng này, nếu không AnyDrip đổi sang member khác thay vì giữ kết nối tới hết thời gian chờ. Tăng nếu mô hình suy luận lâu mới trả lời.",
+      "advanced": true,
+      "restart": false
+    },
+    {
       "key": "router.retryAfterMaxSec",
       "group": "router.retry",
       "type": "integer",
@@ -623,7 +660,7 @@
       "max": 60000,
       "unit": "ms",
       "label": "Thời gian chờ trước khi gửi lại",
-      "description": "Mỗi lần gửi lại chờ gấp đôi lần trước. Tăng để dịch vụ đang lỗi có thêm thời gian hồi lại.",
+      "description": "Mỗi lần gửi lại chờ gấp đôi lần trước. Lỗi nhanh được gửi lại sớm sau khi lần trước kết thúc; lỗi chậm hoặc 429 vẫn chờ đủ thời gian. Tăng để dịch vụ đang lỗi có thêm thời gian hồi lại.",
       "advanced": true,
       "restart": false,
       "legacy": "backoffMs"
@@ -670,6 +707,19 @@
       "advanced": false,
       "restart": false,
       "legacy": "cooldownMs"
+    },
+    {
+      "key": "router.breakerMaxPauseMs",
+      "group": "router.retry",
+      "type": "integer",
+      "default": 60000,
+      "min": 1,
+      "max": 600000,
+      "unit": "ms",
+      "label": "Thời gian tạm ngừng gửi dài nhất",
+      "description": "Mỗi lần dịch vụ AI tiếp tục lỗi sau khi thử lại, thời gian tạm ngừng tăng gấp đôi cho tới mức này. Tăng nếu sự cố thường kéo dài.",
+      "advanced": true,
+      "restart": false
     },
     {
       "key": "router.logCheckSec",
@@ -954,7 +1004,7 @@
       "max": 60000,
       "unit": "ms",
       "label": "Nghỉ giữa hai lần mở bù",
-      "description": "Khoảng cách tối thiểu khi mở thêm kết nối sẵn. Tăng nếu proxy khó chịu với việc mở liên tục.",
+      "description": "Khoảng cách tối thiểu khi mở thêm kết nối sẵn. Khi thiếu nhiều kết nối, các lần mở bù được gom vào một đợt; tăng nếu proxy khó chịu với việc mở liên tục.",
       "advanced": true,
       "restart": false
     },
@@ -1186,12 +1236,22 @@
       "legacy": "probe"
     },
     {
+      "key": "proxy.checkProvider",
+      "group": "proxy.check",
+      "type": "boolean",
+      "default": false,
+      "label": "Kiểm tra proxy bằng chính dịch vụ AI",
+      "description": "Gửi một yêu cầu thật qua proxy tới dịch vụ AI của nhóm provider đang bật (loại không cần khoá). Proxy bị dịch vụ trả 429 bị loại khỏi pool ngay và chỉ được thử lại sau thời gian chờ, nên pool chỉ chứa proxy còn lượt dùng.",
+      "advanced": false,
+      "restart": false
+    },
+    {
       "key": "proxy.checkConcurrency",
       "group": "proxy.check",
       "type": "integer",
       "default": 8,
       "min": 1,
-      "max": 64,
+      "max": 256,
       "unit": "proxy",
       "label": "Số proxy kiểm tra cùng lúc",
       "description": "Tăng để tìm proxy nhanh hơn, giảm nếu mạng nhà bạn bị nghẽn.",
@@ -1334,7 +1394,7 @@
       "type": "integer",
       "default": 4096,
       "min": 1,
-      "max": 4096,
+      "max": 8192,
       "unit": "KiB",
       "label": "Cỡ lớn nhất của một danh sách",
       "description": "Danh sách lớn hơn bị từ chối cả file. Giảm để chặn nguồn trả về dữ liệu rác.",
@@ -1347,7 +1407,7 @@
       "type": "integer",
       "default": 25000,
       "min": 10,
-      "max": 25000,
+      "max": 50000,
       "unit": "proxy",
       "label": "Số proxy lưu tối đa",
       "description": "Đủ số này thì proxy mới từ nguồn bị bỏ qua. Giảm để kiểm tra nhanh hơn và tốn ít bộ nhớ hơn.",
@@ -1498,6 +1558,19 @@
       "restart": false
     },
     {
+      "key": "fleet.probeTimeoutSec",
+      "group": "fleet.recovery",
+      "type": "integer",
+      "default": 20,
+      "min": 1,
+      "max": 600,
+      "unit": "giây",
+      "label": "Thời gian chờ gọi thử provider",
+      "description": "Provider mới hoặc vừa đổi địa chỉ phải trả lời lời gọi thử trong khoảng này; quá hạn thì coi như không gọi được và bị thay.",
+      "advanced": true,
+      "restart": false
+    },
+    {
       "key": "fleet.replaceAfterFailures",
       "group": "fleet.recovery",
       "type": "integer",
@@ -1516,7 +1589,7 @@
       "type": "integer",
       "default": 6,
       "min": 0,
-      "max": 100,
+      "max": 1000,
       "unit": "lần/giờ",
       "label": "Số provider được thay tối đa mỗi giờ",
       "description": "Chặn việc tạo provider mới liên tục khi có sự cố lớn. Tăng nếu proxy của bạn hỏng thường xuyên.",
@@ -1530,7 +1603,7 @@
       "type": "integer",
       "default": 18,
       "min": 0,
-      "max": 100,
+      "max": 1000,
       "unit": "lần/giờ",
       "label": "Số provider mới được thử tối đa mỗi giờ",
       "description": "Provider vừa tạo mà không qua lần thử đầu sẽ bị bỏ để thử cái khác; số bị bỏ không tính vào số provider được thay mỗi giờ. Tăng nếu nhiều proxy của bạn không dùng được.",
@@ -1998,6 +2071,12 @@
       "op": "<=",
       "right": "output.backupDelayMaxMs",
       "message": "Mức chờ thấp nhất không được lớn hơn mức cao nhất."
+    },
+    {
+      "left": "router.breakerPauseMs",
+      "op": "<=",
+      "right": "router.breakerMaxPauseMs",
+      "message": "Thời gian tạm ngừng ban đầu không được dài hơn mức dài nhất."
     },
     {
       "left": "proxy.retryBackoffMs",

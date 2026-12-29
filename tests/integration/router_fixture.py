@@ -2,6 +2,7 @@
 
 import copy
 import json
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
@@ -21,6 +22,8 @@ class ResourceHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        if delay := getattr(self.server, "get_delay", 0):
+            time.sleep(delay)
         self.dispatch()
 
     def do_POST(self):

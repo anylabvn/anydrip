@@ -1,4 +1,4 @@
-import { h } from "../lib/dom.js";
+import { h, button } from "../lib/dom.js";
 import { createTable } from "../lib/table.js";
 import { createFacts, latencyRows } from "../lib/facts.js";
 import { pane, link } from "../lib/pane.js";
@@ -21,12 +21,12 @@ const ownerCell = (fleet) => (fleet ? { text: "AnyDrip", href: fleetHref(fleet) 
 // The at-a-glance row: router state and its counters of the moment.
 function createHero() {
   const statePill = createPill("9Router");
-  const active = createMetric("Đang xử lý", "#router", { bar: true });
-  const sent = createMetric("Đã gửi sang", "#router");
-  const ok = createMetric("Thành công", "#router");
-  const errors = createMetric("Lỗi", "#router");
-  const latency = createMetric("p95 trả lời", "#requests");
-  const version = createMetric("Phiên bản", "#system");
+  const active = createMetric("Đang xử lý", "#router", { bar: true, icon: "activity" });
+  const sent = createMetric("Đã gửi sang", "#router", { icon: "arrowUpRight" });
+  const ok = createMetric("Thành công", "#router", { icon: "checkCircle" });
+  const errors = createMetric("Lỗi", "#router", { icon: "alert" });
+  const latency = createMetric("p95 trả lời", "#requests", { icon: "gauge" });
+  const version = createMetric("Phiên bản", "#system", { icon: "server" });
   const cards = [active, sent, ok, errors, latency, version];
   return {
     root: h("div", { class: "hero" },
@@ -53,7 +53,7 @@ export function mount({ route, setTitle }) {
   const settings = settingsPane("router");
   let readAt = 0;
   const circuits = createTable({
-    key: (row) => row.scope, label: "Đang tạm ngừng gửi", empty: "Không có gì đang bị tạm ngừng.",
+    key: (row) => row.scope, label: "Đang tạm ngừng gửi", empty: "Không có gì đang bị tạm ngừng. 9Router đang gửi bình thường.",
     columns: [
       { id: "scope", label: "Provider", min: 150, get: (row) => memberName(row.scope.replace(/^provider:/, "")) },
       { id: "status", label: "HTTP", width: 56, num: true, get: (row) => row.status || null },
@@ -72,35 +72,31 @@ export function mount({ route, setTitle }) {
       ],
     }),
   };
-  async function readList(name, load) {
+  async function readCatalog() {
     try {
-      lists[name].update(await load());
-    } catch (error) {
-      if (!error.offline) lists[name].update([], "Không đọc được: " + error.message);
-    }
-  }
-  const readCatalog = () => Promise.all([
-    readList("providers", async () => {
       const { nodes, connections } = await api("router", { action: "providers" });
       const types = new Map(nodes.map((node) => [node.id, node.type]));
-      return connections.map((row) => ({ ...row, type: types.get(row.provider) || row.provider }));
-    }),
-  ]);
+      const rows = connections.map((row) => ({ ...row, type: types.get(row.provider) || row.provider }));
+      lists.providers.update(rows, "Tạo nhóm provider để AnyDrip khai báo kết nối trong 9Router.", rows.length ? null : [link("Tạo nhóm", "#fleets/new"), link("Mở Ứng dụng và 9Router", "#system")], rows.length ? null : { icon: "router", title: "Chưa có kết nối nào" });
+    } catch (error) {
+      if (!error.offline) lists.providers.update([], "Không đọc được: " + error.message, [button("Thử lại", readCatalog), link("Mở Ứng dụng và 9Router", "#system")], { icon: "alertCircle", title: "Không đọc được kết nối 9Router", tone: "error" });
+    }
+  }
   const stop = every(CATALOG_MS, readCatalog);
   let view;
   const stage = createStage({
     page: "router", title: "9Router", area: "router",
     onTitle: (title) => { view.title = title; setTitle(title); },
     monitor: h("div", { class: "hop-page" },
-      hero.root,
       h("p", { class: "page-note" }, "9Router nhận yêu cầu từ relay đầu vào và chuyển tới provider. Số liệu tính từ lúc khởi động; biểu đồ theo thời gian ở mục Biểu đồ."),
+      hero.root,
       createSection("Thời gian trả lời", {}, latency.root).root,
       h("div", { class: "split" }, h("div", { class: "stack" }, pane("Kết nối tới provider", {}, lists.providers.root)),
         h("div", { class: "side" }, errors.root, pane("Đang tạm ngừng gửi", {}, circuits.root), settings.root))),
   });
   view = {
     title: "9Router",
-    links: [link("Bật, tắt, cập nhật", "#system")],
+    links: [link("Relay đầu vào", "#input"), link("Relay đầu ra", "#output"), link("Bật, tắt, cập nhật", "#system")],
     root: stage.root,
     route(next) {
       stage.show(next.args[0] === "config" ? "config" : "monitor", next);
@@ -114,7 +110,7 @@ export function mount({ route, setTitle }) {
       latency.update(router);
       errors.update(router.errors);
       readAt = snapshot.at;
-      circuits.update(router.circuits);
+      circuits.update(router.circuits, "Không có gì đang bị tạm ngừng. 9Router đang gửi bình thường.", null, router.circuits?.length ? null : { icon: "checkCircle", title: "Không có gì đang tạm ngừng", tone: "ok" });
     },
     destroy() { stop(); settings.destroy(); stage.destroy(); },
   };

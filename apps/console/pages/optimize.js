@@ -22,8 +22,14 @@ const fleetBody = (fleet, count) => ({
 
 // Writes the chosen pool size for one fleet; the reconciler adds or removes providers to match.
 async function setPool(fleet, count, control) {
+  const before = fleet.desired ?? fleet.count;
   const ok = await attempt(control, () => api("fleets", { action: "save", fleet: fleetBody(fleet, count) }),
-    "Đã đặt cỡ pool " + count + " cho nhóm " + fleet.name + ".");
+    "Đã đặt cỡ pool " + count + " cho nhóm " + fleet.name + ".",
+    before !== count ? { label: "Hoàn tác", run: async () => {
+      await api("fleets", { action: "save", fleet: fleetBody(fleet, before) });
+      toast("Đã trả cỡ pool " + before + " cho nhóm " + fleet.name + ".");
+      readDirectory();
+    } } : null);
   if (ok) readDirectory();
   return ok;
 }
@@ -41,14 +47,27 @@ const valueText = (key, value) => {
 
 function createAdvice() {
   const root = h("div", { class: "advice-list" });
+  let signature = "", latestFleets = [];
   return {
     root,
     update({ pool, changes, facts }, fleets) {
+      latestFleets = fleets || [];
+      const stats = poolStats(fleets);
+      const next = JSON.stringify([
+        pool.map((item) => [item.id, item.name, item.current, item.suggested, item.tone, item.reason]),
+        changes.map((change) => [change.key, change.label, change.current, change.suggested, change.tone, change.reason, change.info]),
+        (fleets || []).map((fleet) => [fleet.id, fleet.name, fleet.desired, fleet.count]),
+        facts.peakActive, facts.maxActive, facts.peakQueued, facts.rateLimited, stats.desired, stats.ready,
+      ]);
+      if (next === signature) return;
+      signature = next;
       const rows = [];
       for (const item of pool) {
         if (item.suggested === item.current) continue;
-        const fleet = (fleets || []).find((row) => row.id === item.id);
-        const apply = button("Đặt cỡ pool " + item.suggested, (event) => fleet && setPool(fleet, item.suggested, event.currentTarget), { class: "primary" });
+        const apply = button("Đặt cỡ pool " + item.suggested, (event) => {
+          const fleet = latestFleets.find((row) => row.id === item.id);
+          if (fleet) setPool(fleet, item.suggested, event.currentTarget);
+        }, { class: "primary" });
         rows.push(h("div", { class: "advice tone-" + item.tone },
           h("div", { class: "advice-main" },
             h("b", null, "Nhóm " + item.name + ": cỡ pool " + item.current + " → " + item.suggested),
@@ -59,7 +78,7 @@ function createAdvice() {
         const area = draft.areaOf(change.key);
         const action = change.info
           ? link("Mở thông số", configHref(area, { key: change.key }))
-          : button("Đưa vào bản sửa", () => applySettings([[change.key, change.suggested]]), { class: "primary" });
+          : button("Đưa vào bản sửa", () => applySettings([[change.key, change.suggested]]));
         rows.push(h("div", { class: "advice tone-" + (change.tone || "warn") },
           h("div", { class: "advice-main" },
             h("b", null, change.label + ": " + valueText(change.key, change.current) + " → " + valueText(change.key, change.suggested)),
@@ -67,7 +86,6 @@ function createAdvice() {
           action));
       }
       if (!rows.length) {
-        const stats = poolStats(fleets);
         rows.push(h("p", { class: "advice-ok" },
           "Cấu hình hiện tại đã tối ưu cho tải hiện tại: cỡ pool " + stats.desired + " provider (sẵn sàng " + stats.ready + "), tải đỉnh "
           + num(facts.peakActive) + " / " + num(facts.maxActive) + " yêu cầu cùng lúc, hàng đợi đỉnh " + num(facts.peakQueued) + ", lỗi 429: " + num(facts.rateLimited) + "."));
@@ -119,8 +137,12 @@ function createCalculator() {
       reserve, maxMembers,
     });
     facts.update(plan);
-    applyPool.replaceChildren(...fleets.map((fleet) => button("Đặt cỡ pool " + plan.pool + " cho " + fleet.name,
-      (event) => setPool(fleet, plan.pool, event.currentTarget), { title: "Lưu cỡ pool " + plan.pool + " cho nhóm " + fleet.name })));
+    const poolSignature = JSON.stringify([plan.pool, fleets.map((fleet) => [fleet.id, fleet.name])]);
+    if (applyPool.poolSignature !== poolSignature) {
+      applyPool.poolSignature = poolSignature;
+      applyPool.replaceChildren(...fleets.map((fleet) => button("Đặt cỡ pool " + plan.pool + " cho " + fleet.name,
+        (event) => setPool(fleet, plan.pool, event.currentTarget), { title: "Lưu cỡ pool " + plan.pool + " cho nhóm " + fleet.name })));
+    }
   }
   return {
     root,
@@ -136,21 +158,21 @@ function createCalculator() {
 }
 
 export function mount() {
-  const poolCard = createMetric("Cỡ pool", "#fleets", { unit: "provider", bar: true });
-  const loadCard = createMetric("Tải đỉnh", "#input", { unit: "yêu cầu cùng lúc", bar: true });
-  const limitCard = createMetric("Lỗi 429", "#events?level=error", { unit: "lần" });
-  const latencyCard = createMetric("Độ trễ p95", "#requests");
+  const poolCard = createMetric("Cỡ pool", "#fleets", { unit: "provider", bar: true, icon: "fleets" });
+  const loadCard = createMetric("Tải đỉnh", "#input", { unit: "yêu cầu cùng lúc", bar: true, icon: "activity" });
+  const limitCard = createMetric("Lỗi 429", "#events?level=error", { unit: "lần", icon: "alert" });
+  const latencyCard = createMetric("Độ trễ p95", "#requests", { icon: "gauge" });
   const hero = h("div", { class: "cards four" }, poolCard.node, loadCard.node, limitCard.node, latencyCard.node);
   const advice = createAdvice();
   const calculator = createCalculator();
   const poolTable = createTable({
     key: (row) => row.id, label: "Cỡ pool từng nhóm", empty: "Chưa có nhóm nào.",
     columns: [
-      { id: "name", label: "Nhóm", min: 110, get: (row) => ({ text: row.name, href: fleetHref(row.id) }) },
-      { id: "phase", label: "Trạng thái", width: 112, get: (row) => badge("phase", row.phase) },
-      { id: "current", label: "Cỡ pool", width: 76, num: true, get: (row) => num(row.current) },
-      { id: "ready", label: "Sẵn sàng", width: 84, num: true, get: (row) => row.ready + " / " + row.current },
-      { id: "target", label: "Đề xuất", width: 76, num: true, get: (row) => ({ text: num(row.suggested), tone: row.suggested !== row.current ? "warn" : null }) },
+      { id: "name", label: "Nhóm", width: 140, get: (row) => ({ text: row.name, href: fleetHref(row.id) }), sort: (row) => row.name },
+      { id: "phase", label: "Trạng thái", width: 126, get: (row) => badge("phase", row.phase), sort: (row) => row.phase },
+      { id: "current", label: "Cỡ pool", width: 76, num: true, get: (row) => num(row.current), sort: (row) => row.current },
+      { id: "ready", label: "Sẵn sàng", width: 84, num: true, get: (row) => row.ready + " / " + row.current, sort: (row) => row.ready },
+      { id: "target", label: "Đề xuất", width: 76, num: true, get: (row) => ({ text: num(row.suggested), tone: row.suggested !== row.current ? "warn" : null }), sort: (row) => row.suggested },
       { id: "reason", label: "Vì sao", min: 220, wrap: true, get: (row) => row.reason },
       { id: "action", label: "", width: 132,
         make: (row, current) => button("Đặt cỡ pool", (event) => {
@@ -161,6 +183,7 @@ export function mount() {
         refresh(node, row) { node.hidden = row.suggested === row.current; node.textContent = "Đặt cỡ pool " + row.suggested; } },
     ],
   });
+  const poolCount = h("span", { class: "note" });
   let lastSnapshot = null;
   const refresh = () => {
     const fleets = directory.fleets || [];
@@ -174,18 +197,20 @@ export function mount() {
     limitCard.set(num(facts.rateLimited), facts.rateLimited ? "trong " + facts.points + " điểm gần nhất" : "không có lỗi 429", facts.rateLimited ? "error" : "ok");
     latencyCard.set(ms(facts.p95) || "—", facts.p95 ? "p95 hiện tại" : "chưa có số liệu", "ok");
     advice.update(result, fleets);
-    poolTable.update(result.pool);
+    poolTable.update(result.pool, "Tạo nhóm để AnyDrip đề xuất cỡ pool theo tải hiện tại.", result.pool.length ? null : link("Tạo nhóm", "#fleets/new"), result.pool.length ? null : { icon: "fleets", title: "Chưa có nhóm provider" });
+    setText(poolCount, num(result.pool.length) + " nhóm");
     calculator.update(fleets, { rps: Math.max(1, Math.round(facts.avgIn * 10) / 10), latencyMs: Math.round(facts.p95 || 2500) });
   };
   const stops = [onDirectory(refresh), draft.subscribe(refresh)];
   return {
     title: "Phương án tối ưu",
+    links: [link("Cung cấp proxy", "#supply")],
     root: h("div", { class: "optimize" },
       h("p", { class: "page-note" }, "Đề xuất dựa trên tải thật trong cửa sổ gần nhất; máy tính bên dưới cho tải mong muốn. Mỗi đề xuất chỉ được ghi khi bạn bấm và xác nhận."),
       hero,
       pane("Đề xuất cho tải hiện tại", { links: [link("Tất cả thông số", "#config")] }, advice.root),
       pane("Tính theo tải mong muốn", {}, calculator.root),
-      pane("Cỡ pool từng nhóm", { links: [link("Nhóm provider", "#fleets")] }, poolTable.root)),
+      pane("Cỡ pool từng nhóm", { tools: [poolCount], links: [link("Nhóm provider", "#fleets")] }, poolTable.root)),
     update({ snapshot }) {
       lastSnapshot = snapshot;
       refresh();

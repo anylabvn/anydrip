@@ -45,6 +45,7 @@ def request(port, path, body=None, headers=None, method="POST", timeout=8):
 
 class QuietServer(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128  # the listen queue is sized at construction; keep bursts from being refused
 
     def handle_error(self, *args):
         pass
@@ -150,6 +151,15 @@ class TrafficHandler(BaseHTTPRequestHandler):
             return self.respond(json.dumps({"object": "list", "data": [{"id": "org/model/slash", "object": "model", "owned_by": "lab"}]}).encode())
         body = json.loads(raw or b"{}")
         identity = event["headers"].get("x-anydrip-client-id", "")
+        if identity in self.server.identity_stall:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "64")
+            self.end_headers()
+            self.wfile.flush()
+            self.server.release.wait(5)
+            self.close_connection = True
+            return
         status = self.server.identity_status.get(identity, body.get("status", 200))
         if body.get("hold"):
             self.server.release.wait(3)
@@ -210,6 +220,7 @@ def endpoint(resources=False):
     server.settings = {"comboStrategy": "fallback", "comboStickyRoundRobinLimit": 1,
                        "comboStrategies": {}, "providerStrategies": {"foreign": {"mode": "keep"}}}
     server.identity_status = {}
+    server.identity_stall = set()
     server.inference_statuses = []
     server.release, server.cancelled = threading.Event(), threading.Event()
     worker = threading.Thread(target=server.serve_forever, daemon=True)

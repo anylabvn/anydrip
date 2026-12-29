@@ -1,7 +1,7 @@
-"""Acceptance 2 against real 9Router 0.6.5: a dead proxy replaces its member whole, refusals stall.
+"""Acceptance 2 against real 9Router 0.6.5: a dead proxy replaces its member whole, refusals too.
 
-The default recovery policy: onRefusal replace (a 429 waits out its window, an auth refusal is
-replaced once), onFailure replace. Loopback fixtures, own supervisor and own ports.
+The default recovery policy: onRefusal replace (a refused identity is replaced whole at once with
+its own identity and proxy), onFailure replace. Loopback fixtures, own supervisor and own ports.
 """
 
 import argparse
@@ -19,7 +19,7 @@ from provider_fixtures import KEY, expect, url
 
 
 def start_replace_fleet(lab):
-    """The default policy: a refused or broken member is replaced whole, a 429 waits its window."""
+    """The default policy: a refused or broken member is replaced whole."""
     lab.set(dict(FAST, **{"proxy.admission": "trusted-sources", "proxy.checkUrl": url(lab.upstream) + "/health"}))
     lab.publish(lab.proxies)
     lab.save_source("lab", trusted=True)
@@ -116,28 +116,22 @@ def refusal_stalls(lab, fleet_id):
                 now = next((m for m in current["members"] if m["id"] == mid), None)
                 expect(now is not None and (now["clientId"], now["proxy"]) == (client, proxy),
                        f"{status_code} leaves every other member untouched")
-            if code == "auth":
-                def replaced():
-                    now = lab.fleet(fleet_id)
-                    successor = next((m for m in now["members"]
-                                      if m["replaces"] == refused_id and not m.get("standby")), None)
-                    return successor if (successor and len(now["members"]) == 5) else None
-                successor = wait_until(replaced, "auth refusal replaced whole", 90)
-                expect(successor["clientId"] and successor["clientId"] != before[refused_id][0]
-                       and successor["proxy"] and successor["proxy"] != before[refused_id][1],
-                       "an auth refusal is replaced with its own identity and proxy")
-            else:
-                time.sleep(8)  # several reconcile passes
-                current = lab.fleet(fleet_id)
-                expect(not any(r["oldId"] == refused_id for r in current["replacements"]),
-                       "a rate-limited member waits out its window instead of being replaced")
+            def replaced():
+                now = lab.fleet(fleet_id)
+                successor = next((m for m in now["members"]
+                                  if m["replaces"] == refused_id and not m.get("standby")), None)
+                return successor if (successor and len(now["members"]) == 5) else None
+            successor = wait_until(replaced, f"{code} refusal replaced whole", 90)
+            expect(successor["clientId"] and successor["clientId"] != before[refused_id][0]
+                   and successor["proxy"] and successor["proxy"] != before[refused_id][1],
+                   f"a {code} refusal is replaced with its own identity and proxy")
             expect(len(lab.fleet(fleet_id)["replacements"]) >= recorded, "replacements are only ever appended")
         finally:
             for client, _ in before.values():
                 lab.upstream.identity_status.pop(client, None)
         lab.ctl("fleets", action="retry", id=fleet_id)
         lab.wait_phase(fleet_id, "ready", ready=5, seconds=120)
-    print("real 9Router: 401 and 429 stall the fleet with a reason and never rotate", flush=True)
+    print("real 9Router: 401 and 429 replace the refused identity whole, the pool keeps serving", flush=True)
 
 
 def run(exe, node, release):

@@ -65,6 +65,10 @@ Số liệu ở ba chặng được đo riêng và không cộng lại: relay đ
 `POST /control` với header `X-AnyDrip: 1`; danh sách thao tác nằm ở
 [`components/control/src/ops/table.cpp`](components/control/src/ops/table.cpp).
 
+Bảng lệnh mở bằng `Ctrl K` để nhảy tới trang, nhóm provider hoặc chạy lệnh toàn cục; `Ctrl S` mở
+bản xem lại thay đổi cấu hình, `[` ẩn/hiện thanh bên, `?` xem toàn bộ phím tắt. Hệ thống hình ảnh,
+thành phần và quy ước giao diện nằm ở [docs/console-design.md](docs/console-design.md).
+
 Mọi tệp trong `apps/console` được liệt kê lúc build (`console_assets.hpp`), nên thêm trang hoặc
 tệp mới thì phải build lại gateway, kể cả khi đang chạy với `--ui`.
 
@@ -137,7 +141,7 @@ Biến môi trường:
 
 | Biến | Ý nghĩa |
 | --- | --- |
-| `ANYDRIP_KEY_*` | Khóa API upstream. Nhóm provider tham chiếu **tên biến**, không lưu khóa; hậu tố `_{n}` cấp một khóa cho mỗi provider |
+| `ANYDRIP_KEY_*` | Khóa API upstream. Nhóm provider tham chiếu **tên biến**, không lưu khóa; hậu tố `_{n}` cấp một khóa cho mỗi provider. Để trống tên biến nếu dịch vụ AI không cần khóa (ví dụ opencode.ai miễn phí) |
 | `ANYDRIP_HOME` | Thư mục state của supervisor (mặc định `state/`) |
 | `ANYDRIP_BIN` | Đường dẫn gateway cho supervisor |
 | `ANYDRIP_HEADLESS` | Không mở trình duyệt |
@@ -152,8 +156,8 @@ của từng bản), `sources/` (danh sách proxy dạng `file:*.txt`). Đổi `
 
 `ctest` chạy các bài đã đăng ký trong [`CMakeLists.txt`](CMakeLists.txt): kiểm tra ranh giới
 component (`scripts/check_architecture.py`), kiểm tra schema và việc dùng khóa
-(`scripts/check_settings.py`), unit test của settings, storage, control và gateway, cùng ba bài
-tích hợp trên loopback.
+(`scripts/check_settings.py`), unit test của settings, storage, control và gateway, cùng bốn bài
+tích hợp trên loopback (gateway, providers, proxy relay, bridge/router).
 
 Các bài cần mạng, bản 9Router thật hoặc trình duyệt không nằm trong `ctest`:
 
@@ -163,6 +167,7 @@ python tests/integration/provider_runtime.py out/release/anydrip.exe --release s
 python tests/integration/managed.py               # thêm --update để cập nhật ảnh chụp kỳ vọng
 node tests/console/fixture-server.mjs             # rồi: python tests/console/browser_check.py
 python tests/lab/harness.py out/release/anydrip.exe tests/lab/scenarios/recovery.json --report out/run.json
+node tests/load/load.mjs out/release/anydrip.exe --mode input --concurrency 100 --seconds 30 --report out/load.json
 ```
 
 `fleet_runtime.py` và `provider_runtime.py` dùng release 0.6.5 đã cache trong `state/releases/0.6.5`

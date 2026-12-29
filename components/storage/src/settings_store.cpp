@@ -86,8 +86,10 @@ Settings loadSettings(Database &db) {
 }
 
 void saveSettings(Database &db, const Settings &settings) {
-    db.put(current, settings.overrides());
-    applyRetention(db, settings);
+    db.transaction([&] {
+        db.put(current, settings.overrides());
+        applyRetention(db, settings);
+    });
 }
 
 } // namespace anydrip

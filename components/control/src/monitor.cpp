@@ -1,5 +1,6 @@
 #include "context.hpp"
 #include "anydrip/core/metrics.hpp"
+#include "anydrip/network/telemetry.hpp"
 
 namespace anydrip {
 namespace {
@@ -52,6 +53,7 @@ J monitorSnapshot(ControlContext &c, J gateway, J tunnel) {
     router["url"] = c.opt.router; // the 9Router page the console links to
     J output = result.value("output", J::object());
     output["tunnel"] = std::move(tunnel);
+    output["selection"] = latencyJson(c.selectionLatency);
     // What client applications call right now, from the running options.
     const auto host = c.opt.listen == "0.0.0.0" ? std::string("127.0.0.1") : c.opt.listen;
     result["input"]["baseUrl"] = "http://" + host + ":" + std::to_string(c.opt.port) + "/v1";

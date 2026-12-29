@@ -146,9 +146,15 @@ class Mock(BaseHTTPRequestHandler):
         self.respond(GOOD)
 
 
+class LabServer(ThreadingHTTPServer):
+    # The concurrency tests open more sockets at once than the default backlog. The listen queue is
+    # sized when the server is constructed, so the class attribute must carry it.
+    request_queue_size = 128
+
+
 @contextlib.contextmanager
 def server(profiles=None):
-    s = ThreadingHTTPServer((HOST, 0), Mock)
+    s = LabServer((HOST, 0), Mock)
     s.lock = threading.Lock()
     s.hits = collections.Counter()
     s.usage = collections.Counter()
@@ -261,8 +267,8 @@ def run():
         server(profiles) as s,
         gateway(args.exe, f"http://{HOST}:{s.server_port}", state) as (port, a),
     ):
-        result = control(a, "settings", body=scenario["settings"])
-        assert result.get("ok"), result
+        result = control(a, "settings", values=scenario["settings"])
+        assert "values" in result, result
 
         def invoke(name):
             t = time.monotonic()
@@ -286,7 +292,18 @@ def run():
             max_workers=min(32, scenario.get("workers", 4))
         ) as pool:
             reports = list(pool.map(invoke, scenario["requests"]))
-        metrics = control(a, "summary")["gateway"]
+        monitor = control(a, "monitor")
+        totals = monitor["input"]["totals"]
+        latency = monitor["input"]["latency"] or {}
+        metrics = {
+            "success": totals["ok"],
+            "failed": totals["failed"],
+            "retry": totals["retried"],
+            "avgMs": latency.get("avgMs", 0),
+            "p95Ms": latency.get("p95Ms", 0),
+            "output": monitor["output"]["http"]["totals"],
+            "router": monitor["router"]["totals"],
+        }
         output = dict(
             scenario=scenario, results=reports, attempts=dict(s.hits), metrics=metrics
         )
@@ -294,7 +311,7 @@ def run():
             prev = json.loads(args.compare.read_text())["metrics"]
             output["delta"] = {
                 k: metrics[k] - prev[k]
-                for k in ("avgMs", "success", "failed", "retry", "avgWait")
+                for k in ("avgMs", "success", "failed", "retry")
             }
         args.report.write_text(json.dumps(output, indent=2))
         print(json.dumps(metrics))

@@ -1,4 +1,3 @@
-import { memberName } from "./directory.js";
 import { errorText, label } from "./labels.js";
 import { num } from "./format.js";
 
@@ -47,4 +46,3 @@ export function eventText(row) {
   if (row.error) parts.push(lowered(errorText(row.error)));
   return (text[row.area + "." + row.event] || [label("area", row.area), row.event].join(": ")) + (parts.length ? ": " + parts.join(", ") : "");
 }
-export const eventMember = (row) => (row.provider ? memberName(row.provider) : null);

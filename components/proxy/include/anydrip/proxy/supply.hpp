@@ -3,12 +3,16 @@
 #include "anydrip/proxy/supply_config.hpp"
 #include "anydrip/storage/database.hpp"
 #include <asio.hpp>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <unordered_set>
 
 namespace anydrip {
 struct ProxyView {
     std::string url, protocol;
     ProxyState state = ProxyState::Unchecked;
-    std::string reason;
+    const char *reason = ""; // a literal from classify: no allocation per record
     Tick checkedAt = 0;   // last probe of this proxy
     bool failing = false;     // recent probes or live traffic could not use it
     bool probeFailed = false; // its own check failed, not only live traffic
@@ -31,13 +35,16 @@ class Supply {
     Supply &operator=(const Supply &) = delete;
 
     void configure(const SupplyConfig &config);
+    void setProviderProbe(ProviderProbe probe); // the AI service to check proxies with
     void setNeed(int proxies); // sum of what enabled fleets need, without reserve
     void pulse();
     void stop(); // stop scheduling and join workers
 
-    std::vector<ProxyView> views() const; // best first
+    // Best first. A reference to a cache rebuilt only when records, policy or time-based state change.
+    const std::vector<ProxyView> &views() const;
     void retryNow();                      // user asked: search again without waiting
     void recheck(const std::string &url); // someone needs fresh evidence about this proxy
+    void recheckMany(const std::vector<std::string> &urls); // batch: one scan for all of them
     // Something outside saw proxy errors: recheck admitted proxies not checked for quietMs.
     void suspectAll(Tick quietMs);
     void trafficFailure(const std::string &url, int threshold, Tick cooldownMs);
@@ -53,20 +60,25 @@ class Supply {
     void fetchSources(const std::string &name); // empty: all enabled
 
     J snapshot() const;                    // contract section 4, "supply"
-    bool probeConfigured() const { return !config.probeUrl.empty(); }
+    bool probeConfigured() const { return !config.probeUrl.empty() || (config.checkProvider && providerProbe.active()); }
     bool hasSources() const;
     bool hasCandidates() const;            // something is still worth checking or fetching
     Admission admission() const { return config.policy.admission; }
     int usableCount() const;
 
   private:
-    ProxyPolicy policy() const;
+    // Upper bound on how long a cached scan may stand: a missed time-based event is still seen soon.
+    static constexpr Tick scanCapMs = 5000;
+    const ProxyPolicy &policy() const;
+    void invalidate(); // records or policy changed: rescan and rebuild cached views
     void persist(const ProxyRecord &record);
+    void persistLater(const ProxyRecord &record); // batched into the next pulse or stop
+    void flushDirty();
+    void flushDirtySync();
     void persistSource(const std::string &name);
     // local: an entry typed in by hand; loopback: a trusted loopback source may list them.
     int ingest(const std::string &text, const std::string &source, const std::string &scheme, bool local,
-               bool loopback = false);
-    bool makeRoom();
+               bool loopback = false, int *added = nullptr);
     void fetchDue();
     void fetchFinished(const std::string &name, const std::string &revision, std::string data, std::string error);
     void checkDue();
@@ -79,12 +91,46 @@ class Supply {
     std::string sourcesDir;
     SupplyHooks hooks;
     SupplyConfig config;
+    ProviderProbe providerProbe;
+    mutable ProxyPolicy policyCache; // config + trusted sources, rebuilt when either changes
+    mutable bool policyDirty = true;
+    mutable std::vector<ProxyView> viewsCache;
+    mutable std::vector<const ProxyRecord *> viewRows;
+    mutable Tick viewsUntil = 0;
+    mutable bool viewsDirty = true;
+    mutable int usableCache = 0;
+    mutable Tick usableUntil = 0;
+    mutable bool usableDirty = true;
+    mutable bool snapshotDirty = true;
+    mutable Tick snapshotUntil = 0;
+    mutable int snapshotTotal = 0, snapshotUsable = 0;
+    mutable J snapshotByState, snapshotByProtocol, snapshotUsableByProtocol, snapshotBySource;
+    mutable bool candidatesCache = false;
+    mutable Tick candidatesUntil = 0;
+    mutable bool candidatesDirty = true;
+    Tick nextScanAt = 0;
+    bool scanDirty = true;
+    struct PendingCheck {
+        std::string url;
+        Tick checkedAt = 0;
+        int kind = 0;
+    };
     std::map<std::string, ProxyRecord> records;
     std::map<std::string, J> feeds;
     std::set<std::string> checking, fetching;
+    std::unordered_set<std::string> dirtyRecords;
+    std::vector<PendingCheck> keepQueue, spareQueue;
+    std::size_t keepPos = 0, sparePos = 0;
     std::deque<Tick> checkedRecently;
-    std::unique_ptr<asio::thread_pool> checkWorkers, fetchWorkers;
-    std::vector<std::unique_ptr<asio::thread_pool>> retiredWorkers;
+    std::unique_ptr<asio::thread_pool> checkWorkers, fetchWorkers, persistWorkers;
+    struct RetiredPool {
+        std::shared_ptr<asio::thread_pool> pool;
+        std::shared_ptr<std::mutex> mutex = std::make_shared<std::mutex>();
+        std::shared_ptr<std::condition_variable> cv = std::make_shared<std::condition_variable>();
+        std::shared_ptr<bool> cancel = std::make_shared<bool>(false);
+        std::future<void> done;
+    };
+    std::vector<RetiredPool> retiredWorkers;
     std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
     int need = 0, roundStarted = 0;
     Tick backoff = 0, pausedUntil = 0;

@@ -21,6 +21,29 @@ J connectionBody(const ManagedResource &wanted, const std::string &nodeId) {
             {"connectionProxyUrl", ""},    {"connectionNoProxy", "*"},    {"providerSpecificData", data}};
 }
 
+J proxyPoolBody(const ManagedResource &wanted) {
+    return {{"name", wanted.name}, {"proxyUrl", wanted.proxyUrl}, {"type", "http"},
+            {"isActive", wanted.active}, {"strictProxy", true}};
+}
+
+J strategySettings(const J &settings, const std::string &provider, const std::string &poolId) {
+    J strategies = settings.value("providerStrategies", J::object());
+    if (!strategies.is_object())
+        strategies = J::object();
+    J entry = strategies.value(provider, J::object());
+    if (!entry.is_object())
+        entry = J::object();
+    if (poolId.empty())
+        entry.erase("proxyPoolId");
+    else
+        entry["proxyPoolId"] = poolId;
+    if (entry.empty())
+        strategies.erase(provider);
+    else
+        strategies[provider] = std::move(entry);
+    return {{"providerStrategies", std::move(strategies)}};
+}
+
 // 9Router may answer a flag as true/false, 1/0 or "true". A value of another kind cannot be
 // compared; rewriting on it would loop on a field 9Router formats its own way, so it counts
 // as a match. Whatever comes in, nothing here throws.
@@ -55,6 +78,21 @@ bool connectionMatches(const J &connection, const J &body) {
            str(data, "apiType") == str(wanted, "apiType") && !data.value("connectionProxyEnabled", false);
 }
 
+bool proxyPoolMatches(const J &pool, const J &body) {
+    return str(pool, "name") == str(body, "name") && str(pool, "proxyUrl") == str(body, "proxyUrl") &&
+           str(pool, "type") == str(body, "type") &&
+           flagMatches(pool.value("isActive", J()), body["isActive"].get<bool>()) &&
+           flagMatches(pool.value("strictProxy", J()), true);
+}
+
+std::string strategyPool(const J &settings, const std::string &provider) {
+    const J strategies = settings.value("providerStrategies", J::object());
+    if (!strategies.is_object())
+        return "";
+    const J entry = strategies.value(provider, J::object());
+    return entry.is_object() ? str(entry, "proxyPoolId") : "";
+}
+
 // The recorded id wins; otherwise the reserved name identifies what a crash left behind.
 const J *ownRow(const J &rows, const std::string &id, const std::string &name) {
     const J *byName = nullptr;
@@ -76,11 +114,42 @@ const char *actionName(Kind kind) {
     case Kind::UpdateConnection: return "update_connection";
     case Kind::DeleteConnection: return "delete_connection";
     case Kind::DeleteNode: return "delete_node";
+    case Kind::CreateProxyPool: return "create_proxy_pool";
+    case Kind::UpdateProxyPool: return "update_proxy_pool";
+    case Kind::DeleteProxyPool: return "delete_proxy_pool";
+    case Kind::UpdateSettings: return "update_settings";
     }
     return "unknown";
 }
 
+namespace {
+ResourcePlan planNative(const ManagedResource &wanted, const RouterSnapshot &seen, bool refreshKey) {
+    ResourcePlan plan;
+    plan.native = true;
+    const J body = proxyPoolBody(wanted);
+    const J *own = ownRow(seen.proxyPools, wanted.proxyPoolId, wanted.name);
+    // A second pool under the reserved name is a leftover of an interrupted write.
+    for (const auto &row : seen.proxyPools)
+        if (own && &row != own && str(row, "name") == wanted.name)
+            plan.actions.push_back({Kind::DeleteProxyPool, wanted.owner, str(row, "id"), {}});
+    if (!own) {
+        plan.actions.push_back({Kind::CreateProxyPool, wanted.owner, "", body});
+        return plan;
+    }
+    plan.proxyPoolId = str(*own, "id");
+    if (refreshKey || !proxyPoolMatches(*own, body))
+        plan.actions.push_back({Kind::UpdateProxyPool, wanted.owner, plan.proxyPoolId, body});
+    // The built-in provider must point at this pool; every other strategy stays untouched.
+    if (strategyPool(seen.settings, wanted.provider) != plan.proxyPoolId)
+        plan.actions.push_back(
+            {Kind::UpdateSettings, wanted.owner, "", strategySettings(seen.settings, wanted.provider, plan.proxyPoolId)});
+    return plan;
+}
+} // namespace
+
 ResourcePlan planResource(const ManagedResource &wanted, const RouterSnapshot &seen, bool refreshKey) {
+    if (wanted.native)
+        return planNative(wanted, seen, refreshKey);
     ResourcePlan plan;
     const J node = nodeBody(wanted);
     const J *own = ownRow(seen.nodes, wanted.nodeId, wanted.name);
@@ -134,6 +203,25 @@ ResourcePlan planResource(const ManagedResource &wanted, const RouterSnapshot &s
 
 RemovalPlan planRemoval(const ManagedResource &owned, const RouterSnapshot &seen) {
     RemovalPlan plan;
+    if (owned.native) {
+        std::set<std::string> pools;
+        for (const auto &row : seen.proxyPools)
+            if (str(row, "name") == owned.name || (!owned.proxyPoolId.empty() && str(row, "id") == owned.proxyPoolId))
+                pools.insert(str(row, "id"));
+        // A connection bound to the pool keeps it alive; deleting it would break that provider.
+        for (const auto &row : seen.connections)
+            if (pools.contains(str(row, "proxyPoolId")))
+                plan.foreignBinding = true;
+        if (!plan.foreignBinding)
+            for (const auto &id : pools)
+                plan.actions.push_back({Kind::DeleteProxyPool, owned.owner, id, {}});
+        // Stop pointing the built-in provider at a pool that is going away.
+        const auto current = strategyPool(seen.settings, owned.provider);
+        if (!current.empty() && (pools.contains(current) || current == owned.proxyPoolId))
+            plan.actions.push_back(
+                {Kind::UpdateSettings, owned.owner, "", strategySettings(seen.settings, owned.provider, "")});
+        return plan;
+    }
     std::set<std::string> nodes;
     for (const auto &row : seen.nodes)
         if (str(row, "name") == owned.name)

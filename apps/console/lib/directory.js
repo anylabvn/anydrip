@@ -34,7 +34,7 @@ export const startDirectory = () => every(READ_MS, readDirectory);
 export function proxyAddress(url) {
   return String(url || "").replace(/^[a-z0-9]+:\/\//i, "").replace(/^.*@/, "").replace(/\/$/, "");
 }
-export const proxyScheme = (url) => (/^([a-z0-9]+):\/\//i.exec(url || "")?.[1] || "").toUpperCase();
+const proxyScheme = (url) => (/^([a-z0-9]+):\/\//i.exec(url || "")?.[1] || "").toUpperCase();
 export const proxyCell = (url) => ({ text: proxyAddress(url), mono: true, title: [proxyScheme(url), proxyAddress(url)].filter(Boolean).join(" ") });
 
 // The provider of a request or event is a member id, or the plain name of a provider made in 9Router.

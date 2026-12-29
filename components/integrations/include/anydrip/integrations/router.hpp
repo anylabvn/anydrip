@@ -20,6 +20,8 @@ struct RouterClient {
 // What the reconciler needs to see, read in one pass.
 struct RouterSnapshot {
     J nodes = J::array(), connections = J::array();
+    J proxyPools = J::array(); // proxy pools; rows carry proxy URLs with credentials
+    J settings = J::object();  // settings, for provider strategies
 };
 RouterSnapshot observe(const RouterClient &router);
 

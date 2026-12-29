@@ -1,6 +1,7 @@
-import { h, button } from "../lib/dom.js";
+import { h, button, setText } from "../lib/dom.js";
+import { icon } from "../lib/icons.js";
 import { createFacts } from "../lib/facts.js";
-import { pane } from "../lib/pane.js";
+import { pane, link } from "../lib/pane.js";
 import { ago, fullTime, num, span } from "../lib/format.js";
 import { api } from "../lib/api.js";
 import { every } from "../lib/poll.js";
@@ -32,7 +33,10 @@ export function mount({ route, setTitle }) {
     ["Tìm bản mới", (item) => outside(item) || (item.checked ? { text: ago(new Date(item.checked).getTime()), title: String(item.checked) } : { text: "Chưa lần nào", tone: "muted" })],
   ], "9Router");
   const appPill = createPill("AnyDrip"), routerPill = createPill("9Router"), loginPill = createPill("Đăng nhập quản trị");
-  const fault = h("p", { class: "reason tone-error", role: "alert", hidden: true });
+  const faultText = h("span");
+  const fault = h("div", { class: "reason tone-error fault-inline", role: "alert", hidden: true },
+    icon("alertCircle", 16), faultText, button("Thử lại", () => read()), link("Sự kiện hệ thống", "#events?area=system"));
+  const setupNote = h("p", { class: "notice tone-warn", hidden: true }, "9Router chưa được đặt mật khẩu quản trị. Đặt mật khẩu để AnyDrip quản lý tiến trình, cập nhật và khởi động lại 9Router.");
   // What the supervisor answered is the new state, so the page shows it before the next poll.
   const apply = (next) => { if (next && next.managed !== undefined) { status = next; paint(); } };
   const run = (text, action, done, question, danger = true) => button(text, async (event) => {
@@ -60,6 +64,8 @@ export function mount({ route, setTitle }) {
   const dashboard = h("a", { class: "button", target: "_blank", rel: "noreferrer", hidden: true }, "Mở trang 9Router");
   const theme = h("select", { "aria-label": "Màu giao diện", onchange: () => setTheme(theme.value) }, themes.map(([value, text]) => h("option", { value }, text)));
   theme.value = currentTheme();
+  const syncTheme = () => { theme.value = currentTheme(); };
+  window.addEventListener("anydrip:theme", syncTheme);
   const settings = settingsPane("system");
 
   function paint() {
@@ -67,7 +73,8 @@ export function mount({ route, setTitle }) {
     router.update(status);
     routerPill.set(status.managed === false ? { text: "Chạy bên ngoài", tone: "" } : status.running ? { text: "Đang chạy", tone: "ok" } : { text: "Đã dừng", tone: "error" });
     fault.hidden = !status.fault;
-    fault.textContent = status.fault || "";
+    setText(faultText, status.fault || "");
+    setupNote.hidden = !status.setup;
     const managed = status.managed !== false;
     start.hidden = !managed || status.running;
     stop.hidden = restart.hidden = !managed || !status.running;
@@ -79,7 +86,7 @@ export function mount({ route, setTitle }) {
   }
   async function read() {
     try { status = await api("runtime", { action: "status" }); }
-    catch (error) { if (!error.offline) { fault.textContent = "Không đọc được trạng thái 9Router: " + error.message; fault.hidden = false; } return; }
+    catch (error) { if (!error.offline) { setText(faultText, "Không đọc được trạng thái 9Router: " + error.message); fault.hidden = false; } return; }
     paint();
   }
   const end = every(READ_MS, read);
@@ -93,10 +100,11 @@ export function mount({ route, setTitle }) {
       fault,
       h("div", { class: "columns three grow" },
         pane("AnyDrip", {}, app.root, h("div", { class: "pane-actions" }, restartApp, h("label", { class: "inline" }, "Màu giao diện", theme))),
-        pane("9Router", {}, router.root, h("div", { class: "pane-actions" }, login, start, stop, restart, check, update, rollback, dashboard)), settings.root)),
+        pane("9Router", {}, setupNote, router.root, h("div", { class: "pane-actions" }, login, start, stop, restart, check, update, rollback, dashboard)), settings.root)),
   });
   view = {
     title: "Ứng dụng và 9Router",
+    links: [link("9Router", "#router"), link("Sự kiện hệ thống", "#events?area=system")],
     root: stage.root,
     route(next) {
       stage.show(next.args[0] === "config" ? "config" : "monitor", next);
@@ -117,7 +125,7 @@ export function mount({ route, setTitle }) {
       }
       if (status) router.update(status);
     },
-    destroy() { end(); settings.destroy(); stage.destroy(); },
+    destroy() { end(); window.removeEventListener("anydrip:theme", syncTheme); settings.destroy(); stage.destroy(); },
   };
   view.route(route);
   return view;

@@ -1,4 +1,4 @@
-import { h } from "../lib/dom.js";
+import { h, button } from "../lib/dom.js";
 import { createTable } from "../lib/table.js";
 import { pane, link } from "../lib/pane.js";
 import { num, ratio } from "../lib/format.js";
@@ -6,6 +6,8 @@ import { badge } from "../lib/labels.js";
 import { createMetric, createPill } from "../lib/cards.js";
 import { hashFor } from "../shell/routes.js";
 import { createStage } from "../lib/stage.js";
+import { api } from "../lib/api.js";
+import { every } from "../lib/poll.js";
 import { settingsPane } from "./shared.js";
 
 const SOURCES_MS = 5000;
@@ -13,12 +15,12 @@ const inventory = (query) => hashFor("inventory", [], query);
 
 // The top row: the pool balance at a glance, one card per number an operator acts on.
 function createHero() {
-  const usable = createMetric("Dùng được", "#inventory", { spark: "usable", bar: true });
-  const deficit = createMetric("Còn thiếu", "#inventory");
-  const demand = createMetric("Nhóm cần", "#fleets");
-  const checking = createMetric("Đang kiểm tra");
-  const speed = createMetric("Kiểm tra mỗi phút");
-  const known = createMetric("Tổng đã biết");
+  const usable = createMetric("Dùng được", "#inventory", { spark: "usable", bar: true, icon: "shield", sparkFormat: num });
+  const deficit = createMetric("Còn thiếu", "#inventory", { icon: "alert" });
+  const demand = createMetric("Nhóm cần", "#fleets", { icon: "fleets" });
+  const checking = createMetric("Đang kiểm tra", null, { icon: "activity" });
+  const speed = createMetric("Kiểm tra mỗi phút", null, { icon: "gauge" });
+  const known = createMetric("Tổng đã biết", null, { icon: "inventory" });
   const statePill = createPill("Proxy");
   return {
     root: h("div", { class: "hero" }, h("div", { class: "pills" }, statePill.node), h("div", { class: "cards" }, usable.node, deficit.node, demand.node, checking.node, speed.node, known.node)),
@@ -65,18 +67,28 @@ export function mount({ route, setTitle }) {
     ],
   });
   const settings = settingsPane("proxy");
+  async function readSources() {
+    try {
+      const { sources: rows } = await api("sources", { action: "list" });
+      sources.update(rows, "Thêm nguồn để AnyDrip tự tải proxy theo chu kỳ hoặc bằng tay.", rows.length ? null : link("Thêm nguồn", "#sources"), rows.length ? null : { icon: "sources", title: "Chưa có nguồn proxy" });
+    } catch (error) {
+      if (!error.offline) sources.update([], "Không đọc được: " + error.message, [button("Thử lại", readSources), link("Mở Nguồn proxy", "#sources")], { icon: "alertCircle", title: "Không đọc được nguồn proxy", tone: "error" });
+    }
+  }
+  const stopSources = every(5000, readSources);
   let view;
   const stage = createStage({
     page: "supply", title: "Cung cấp proxy", area: "proxy",
     onTitle: (title) => { view.title = title; setTitle(title); },
     monitor: h("div", { class: "hop-page" },
-      hero.root,
       h("p", { class: "page-note" }, "Proxy được cấp theo nhu cầu của các nhóm cộng phần dự phòng. Khi thiếu, AnyDrip tự tải nguồn và kiểm tra; biểu đồ theo thời gian ở mục Biểu đồ."),
+      hero.root,
       h("div", { class: "columns two" }, pane("Theo trạng thái", {}, states.root), pane("Theo loại", {}, protocols.root)),
       h("div", { class: "columns two grow" }, pane("Theo nguồn", { links: [link("Sửa nguồn", "#sources")] }, sources.root), settings.root)),
   });
   view = {
     title: "Cung cấp proxy",
+    links: [link("Danh sách proxy", "#inventory"), link("Nguồn proxy", "#sources")],
     root: stage.root,
     route(next) {
       stage.show(next.args[0] === "config" ? "config" : "monitor", next);
@@ -87,10 +99,14 @@ export function mount({ route, setTitle }) {
       const supply = snapshot?.supply;
       if (!supply) return;
       hero.update({ supply, series: snapshot.series });
-      states.update(Object.entries(supply.byState || {}).map(([state, count]) => ({ state, count, total: supply.total })));
-      protocols.update(Object.entries(supply.byProtocol || {}).map(([id, total]) => ({ id, total, usable: supply.usableByProtocol?.[id] ?? 0 })));
+      const emptyLook = supply.total ? null : { icon: "shield", title: "Chưa có proxy nào" };
+      const emptyAction = supply.total ? null : [link("Thêm nguồn proxy", "#sources"), link("Nhập proxy", "#inventory")];
+      states.update(Object.entries(supply.byState || {}).map(([state, count]) => ({ state, count, total: supply.total })),
+        "Thêm nguồn proxy hoặc nhập tay để bắt đầu thống kê.", emptyAction, emptyLook);
+      protocols.update(Object.entries(supply.byProtocol || {}).map(([id, total]) => ({ id, total, usable: supply.usableByProtocol?.[id] ?? 0 })),
+        "Thêm nguồn proxy hoặc nhập tay để bắt đầu thống kê.", emptyAction, emptyLook);
     },
-    destroy() { settings.destroy(); stage.destroy(); },
+    destroy() { stopSources(); settings.destroy(); stage.destroy(); },
   };
   view.route(route);
   return view;

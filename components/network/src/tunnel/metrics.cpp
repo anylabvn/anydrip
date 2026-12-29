@@ -14,7 +14,8 @@ J Metrics::totals() const {
             {"cancelled", cancelled}, {"shutdownSessions", shutdownSessions},
             {"sessionFailures", sessionFailures}, {"warmHits", warmHits}, {"racedWins", racedWins},
             {"cooldownSkipped", cooldownSkipped}, {"bytesUp", bytesUp}, {"bytesDown", bytesDown},
-            {"refilled", refilled}, {"retired", retired}, {"candidates", all.json()},
+            {"refilled", refilled}, {"retired", retired}, {"routeTrips", routeTrips},
+            {"peakSessions", peakSessions}, {"candidates", all.json()},
             {"foreground", foreground.json()}, {"background", background.json()}};
 }
 } // namespace anydrip::tunnel

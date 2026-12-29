@@ -7,7 +7,7 @@ J ProxyRecord::json() const {
             {"verifiedAt", verifiedAt},   {"cooldownUntil", cooldownUntil}, {"addedAt", addedAt},
             {"failures", failures},       {"wins", wins},             {"trafficFailures", trafficFailures},
             {"passed", passed},           {"total", total},           {"ms", ms},
-            {"error", error}};
+            {"avgMs", avgMs},             {"error", error}};
 }
 
 ProxyRecord ProxyRecord::from(std::string url, const J &stored) {
@@ -24,6 +24,7 @@ ProxyRecord ProxyRecord::from(std::string url, const J &stored) {
     r.passed = stored.value("passed", 0);
     r.total = stored.value("total", 0);
     r.ms = stored.value("ms", 0);
+    r.avgMs = stored.value("avgMs", r.ms);
     r.error = str(stored, "error");
     if (stored.contains("status")) {
         // Previous records: a disabled row was a user decision, trusted+approved an explicit allow.
@@ -75,7 +76,7 @@ const char *stateName(ProxyState state) {
 ProxyVerdict classify(const ProxyRecord &r, const ProxyPolicy &policy, Tick at) {
     if (r.blocked)
         return {ProxyState::Blocked, "Người dùng đã chặn proxy này."};
-    if (!policy.protocols.contains(r.protocol()))
+    if (!policy.protocols.contains(std::string_view(r.url).substr(0, r.url.find(':'))))
         return {ProxyState::Excluded, "Giao thức của proxy đang bị tắt trong cài đặt."};
     if (!admitted(r, policy))
         return {ProxyState::Unadmitted, "Chính sách nhận proxy chưa chấp nhận proxy này."};
@@ -98,12 +99,23 @@ void applyCheck(ProxyRecord &r, const ProxyCheck &check, const ProxyPolicy &poli
     r.checkedAt = at;
     r.ms = check.ms;
     r.error = check.ok ? "" : check.error;
+    if (check.rateLimited) {
+        // The provider answered 429 through this exit: the proxy is healthy but its quota is
+        // spent, so it leaves the pool until the wait it was given is over.
+        r.verifiedAt = 0;
+        r.wins = 0;
+        r.error = "rate_limited";
+        r.cooldownUntil = std::max(r.cooldownUntil, at + check.cooldownMs);
+        r.due = r.cooldownUntil > at; // recheck as soon as the wait ends, not after recheckMs
+        return;
+    }
     if (check.refused)
         return;
     ++r.total;
     if (check.ok) {
         ++r.passed;
         ++r.wins;
+        r.avgMs = r.avgMs > 0 ? (r.avgMs * 3 + check.ms + 2) / 4 : check.ms;
         r.failures = 0;
         r.verifiedAt = at;
         if (r.quarantined && r.wins >= policy.recoveryWins)
@@ -121,7 +133,7 @@ void applyTrafficFailure(ProxyRecord &r, int threshold, Tick cooldownMs, Tick at
     if (++r.trafficFailures < threshold)
         return;
     r.trafficFailures = 0;
-    r.cooldownUntil = at + cooldownMs;
+    r.cooldownUntil = std::max(r.cooldownUntil, at + cooldownMs);
     r.verifiedAt = 0; // the old proof no longer holds
 }
 

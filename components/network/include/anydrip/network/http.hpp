@@ -23,7 +23,7 @@ struct Client : std::enable_shared_from_this<Client> {
     asio::steady_timer timer;
     llhttp_t parser{};
     llhttp_settings_t settings{};
-    std::array<char, readChunk> buf{};
+    std::array<char, readChunk> buf;
     std::string url, method, body, key, value;
     Headers headers;
     std::shared_ptr<const HttpLimits> limits;

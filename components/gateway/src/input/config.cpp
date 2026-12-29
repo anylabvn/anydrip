@@ -20,6 +20,8 @@ InputConfig InputConfig::from(const Settings &s) {
     c.deadlineMs = s.integer("input.deadlineMs");
     c.agingMs = s.integer("input.agingMs");
     c.graceMs = s.integer("system.shutdownGraceMs");
+    c.shedAfterMs = s.integer("input.shedAfterMs");
+    c.preemptOnFull = s.flag("input.preemptOnFull");
     c.connectMs = s.integer("router.connectMs");
     c.timeoutMs = s.integer("router.timeoutMs");
     c.retries = s.integer("router.retries");
@@ -27,6 +29,7 @@ InputConfig InputConfig::from(const Settings &s) {
     c.retryPerMinute = s.integer("router.retryPerMinute");
     c.breakerFailures = s.integer("router.breakerFailures");
     c.breakerPauseMs = s.integer("router.breakerPauseMs");
+    c.breakerMaxPauseMs = s.integer("router.breakerMaxPauseMs");
     c.viaProxy = s.text("router.viaProxy");
     c.listed = s.integer("system.recentItems");
     const auto mode = s.text("input.streamMode");

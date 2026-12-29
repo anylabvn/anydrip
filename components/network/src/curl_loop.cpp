@@ -1,10 +1,11 @@
 #include "anydrip/network/curl_loop.hpp"
+#include <unordered_map>
 
 namespace anydrip {
 namespace {
-using tcp = asio::ip::tcp;
+using udp = asio::ip::udp;
 
-tcp nativeProtocol(curl_socket_t fd) {
+udp nativeProtocol(curl_socket_t fd) {
     sockaddr_storage address{};
 #ifdef _WIN32
     int size = sizeof(address);
@@ -12,11 +13,11 @@ tcp nativeProtocol(curl_socket_t fd) {
     socklen_t size = sizeof(address);
 #endif
     return getsockname(fd, reinterpret_cast<sockaddr *>(&address), &size) == 0 && address.ss_family == AF_INET6
-               ? tcp::v6()
-               : tcp::v4();
+               ? udp::v6()
+               : udp::v4();
 }
 
-void relinquish(tcp::socket &socket) {
+void relinquish(udp::socket &socket) {
     if (!socket.is_open())
         return;
     asio::error_code ec;
@@ -27,7 +28,9 @@ void relinquish(tcp::socket &socket) {
 enum Direction { Read, Write, Error, Directions };
 
 struct Watch {
-    tcp::socket socket;
+    // Readiness only: a datagram socket keeps Asio's Windows IOCP backend on the select reactor
+    // for read waits, so no 0-byte WSARecv is left pending when libcurl takes the descriptor back.
+    udp::socket socket;
     int interest = 0;
     bool pending[Directions] = {};
     explicit Watch(asio::io_context &io) : socket(io) {}
@@ -44,13 +47,23 @@ struct Watch {
 struct CurlLoop::State : std::enable_shared_from_this<CurlLoop::State> {
     asio::io_context &io;
     CURLM *multi = curl_multi_init();
+    CURLSH *shared = nullptr;
     asio::steady_timer timer;
-    std::map<curl_socket_t, std::shared_ptr<Watch>> watches;
-    std::map<CURL *, Done> handlers;
+    std::unordered_map<curl_socket_t, std::shared_ptr<Watch>> watches;
+    std::unordered_map<CURL *, Done> handlers;
+    std::vector<std::pair<CURL *, CURLcode>> finished;
     std::uint64_t revision = 0;
 
     explicit State(asio::io_context &context) : io(context), timer(context) {
         require(multi != nullptr, "Cannot initialize transfer loop");
+        shared = curl_share_init();
+        if (shared) {
+            curl_share_setopt(shared, CURLSHOPT_LOCKFUNC,
+                              +[](CURL *, curl_lock_data, curl_lock_access, void *) {});
+            curl_share_setopt(shared, CURLSHOPT_UNLOCKFUNC, +[](CURL *, curl_lock_data, void *) {});
+            curl_share_setopt(shared, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+            curl_share_setopt(shared, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+        }
         curl_multi_setopt(multi, CURLMOPT_SOCKETFUNCTION,
             +[](CURL *, curl_socket_t fd, int action, void *data, void *) -> int {
                 static_cast<State *>(data)->watch(fd, action);
@@ -76,6 +89,8 @@ struct CurlLoop::State : std::enable_shared_from_this<CurlLoop::State> {
         watches.clear();
         handlers.clear();
         curl_multi_cleanup(std::exchange(multi, nullptr));
+        if (shared)
+            curl_share_cleanup(std::exchange(shared, nullptr));
     }
 
     void timeout(long ms) {
@@ -121,6 +136,9 @@ struct CurlLoop::State : std::enable_shared_from_this<CurlLoop::State> {
                 watches.erase(fd);
                 return;
             }
+            // libcurl drives every transfer non-blocking; a socket that slipped back into
+            // blocking mode would stall the whole IO thread inside recv/send.
+            entry->socket.non_blocking(true, ec);
         }
         entry->interest = action;
         arm(fd, entry);
@@ -156,15 +174,18 @@ struct CurlLoop::State : std::enable_shared_from_this<CurlLoop::State> {
             return;
         int running = 0, remaining = 0;
         const auto code = curl_multi_socket_action(multi, fd, action, &running);
-        std::vector<std::pair<CURL *, CURLcode>> finished;
+        // Reuse the buffer across calls; a completion handler may re-enter drive(), so the outer
+        // call keeps its own list while the member stays available for the inner one.
+        auto doneList = std::move(finished);
+        doneList.clear();
         if (code != CURLM_OK)
             for (const auto &[easy, done] : handlers)
-                finished.emplace_back(easy, CURLE_FAILED_INIT);
+                doneList.emplace_back(easy, CURLE_FAILED_INIT);
         else
             while (const auto message = curl_multi_info_read(multi, &remaining))
                 if (message->msg == CURLMSG_DONE)
-                    finished.emplace_back(message->easy_handle, message->data.result);
-        for (const auto &[easy, result] : finished) {
+                    doneList.emplace_back(message->easy_handle, message->data.result);
+        for (const auto &[easy, result] : doneList) {
             // An earlier handler may have removed this transfer.
             const auto it = handlers.find(easy);
             if (it == handlers.end())
@@ -173,12 +194,15 @@ struct CurlLoop::State : std::enable_shared_from_this<CurlLoop::State> {
             handlers.erase(it);
             done(result);
         }
+        finished = std::move(doneList);
     }
 };
 
 CurlLoop::CurlLoop(asio::io_context &io) : state(std::make_shared<State>(io)) {}
 CurlLoop::~CurlLoop() { state->close(); }
 CURLM *CurlLoop::handle() const { return state->multi; }
+CURLSH *CurlLoop::share() const { return state->shared; }
+asio::io_context &CurlLoop::io() const { return state->io; }
 
 bool CurlLoop::add(CURL *easy, Done done) {
     if (!state->multi)

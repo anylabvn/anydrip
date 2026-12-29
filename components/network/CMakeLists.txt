@@ -4,6 +4,7 @@ add_library(anydrip_network STATIC
   src/telemetry.cpp
   src/trace.cpp
   src/curl_loop.cpp
+  src/opencode_tls.cpp
   src/http_client.cpp
   src/http_server.cpp
   src/tunnel/address.cpp

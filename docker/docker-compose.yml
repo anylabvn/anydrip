@@ -1,0 +1,35 @@
+services:
+  anydrip:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: anydrip:local
+    container_name: anydrip
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:20128:20128"   # input relay (client-facing)
+      - "127.0.0.1:20150:20151"   # console + control API
+    volumes:
+      - anydrip-data:/data
+    environment:
+      ANYDRIP_DATA: /data
+      ANYDRIP_FLEET_COUNT: "20"
+      ANYDRIP_FLEET_NAME: oc
+      ANYDRIP_MODEL: deepseek-v4.1-flash-free
+      ANYDRIP_PSIPHON_SLOTS: "12"
+      ANYDRIP_TOR_INSTANCES: "2"
+      ANYDRIP_WARP_ENABLED: "1"
+      ANYDRIP_PUBLIC_SOURCES: "1"
+      ANYDRIP_CONNECTIONS: "192"
+      ANYDRIP_PSIPHON_ROTATE_SEC: "300"
+      ANYDRIP_TOR_ROTATE_SEC: "300"
+      ANYDRIP_WARP_ROTATE_SEC: "600"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -m 5 http://127.0.0.1:20150/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  anydrip-data:

@@ -70,7 +70,7 @@ void parseRecovery(Fleet &fleet, const J &overrides) {
     static const std::map<std::string, std::pair<int, int>> ranges = {
         {"proxyFailures", {1, 100}},    {"proxyPauseSec", {1, 86400}},
         {"providerPauseSec", {1, 86400}}, {"rateLimitWaitSec", {1, 86400}},
-        {"replaceAfterFailures", {1, 100}}, {"maxReplacementsPerHour", {0, 100}}, {"maxProbeAttemptsPerHour", {0, 100}},
+        {"replaceAfterFailures", {1, 100}}, {"maxReplacementsPerHour", {0, 1000}}, {"maxProbeAttemptsPerHour", {0, 1000}},
         {"refusalStreakBeforeStop", {0, 10}}};
     for (const auto &[key, value] : overrides.items()) {
         const auto field = "recovery." + key;
@@ -186,6 +186,8 @@ std::string upstreamAuthority(const std::string &base) {
 }
 
 std::string memberKeyEnv(const Fleet &fleet, int index) {
+    if (fleet.keyEnv.empty())
+        return "";
     std::string key = fleet.keyEnv;
     const auto value = std::to_string(index);
     for (auto at = key.find(indexMark); at != std::string::npos; at = key.find(indexMark, at + value.size()))
@@ -228,11 +230,14 @@ Fleet parseFleet(const J &body, const FleetDefaults &defaults) {
     if (!safeURL(f.baseUrl) || f.baseUrl.find_first_of("%\\") != std::string::npos ||
         f.baseUrl.find("/../") != std::string::npos || upstreamAuthority(f.baseUrl).empty())
         invalid("upstream.baseUrl", "Địa chỉ API phải là http(s), không chứa mật khẩu hay tham số.");
+    // An empty name means the AI service needs no credential (for example opencode.ai free models).
     f.keyEnv = textField(upstream, "keyEnv", "", "upstream.keyEnv");
-    const auto expanded = memberKeyEnv(f, 1);
-    if (!expanded.starts_with(keyPrefix) || expanded.size() <= keyPrefix.size() || expanded.size() > maxKeyEnv ||
-        expanded.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos)
-        invalid("upstream.keyEnv", "Ghi tên biến môi trường dạng ANYDRIP_KEY_TEN hoặc ANYDRIP_KEY_TEN_{n}.");
+    if (!f.keyEnv.empty()) {
+        const auto expanded = memberKeyEnv(f, 1);
+        if (!expanded.starts_with(keyPrefix) || expanded.size() <= keyPrefix.size() || expanded.size() > maxKeyEnv ||
+            expanded.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos)
+            invalid("upstream.keyEnv", "Ghi tên biến môi trường dạng ANYDRIP_KEY_TEN hoặc ANYDRIP_KEY_TEN_{n}.");
+    }
     f.models = textList(upstream.value("models", J::array()), "upstream.models");
 
     const J proxy = section(body, "proxy");
@@ -257,6 +262,31 @@ Fleet parseFleet(const J &body, const FleetDefaults &defaults) {
         invalid("identity.userAgent", "User-Agent có ký tự không hợp lệ.");
     parseRecovery(f, section(body, "recovery"));
     return f;
+}
+
+namespace {
+std::string loopAuthority(const std::string &url) {
+    auto authority = upstreamAuthority(url);
+    if (authority.starts_with("localhost:"))
+        authority.replace(0, 9, "127.0.0.1");
+    else if (authority.starts_with("[::1]:"))
+        authority.replace(0, 5, "127.0.0.1");
+    return authority;
+}
+} // namespace
+
+void checkUpstream(const Fleet &fleet, const std::string &routerUrl, const std::string &bridgeBase,
+                   const std::string &inputUrl) {
+    const auto target = loopAuthority(fleet.baseUrl);
+    if (!routerUrl.empty() && target == loopAuthority(routerUrl))
+        invalid("upstream.baseUrl",
+                "Địa chỉ API đang trỏ về 9Router của AnyDrip. Nhập địa chỉ gốc của dịch vụ AI, ví dụ https://opencode.ai/zen/v1.");
+    if (!bridgeBase.empty() && target == loopAuthority(bridgeBase))
+        invalid("upstream.baseUrl",
+                "Địa chỉ API đang trỏ về bridge của AnyDrip. Nhập địa chỉ gốc của dịch vụ AI, ví dụ https://opencode.ai/zen/v1.");
+    if (!inputUrl.empty() && target == loopAuthority(inputUrl))
+        invalid("upstream.baseUrl",
+                "Địa chỉ API đang trỏ về relay đầu vào của AnyDrip. Nhập địa chỉ gốc của dịch vụ AI, ví dụ https://opencode.ai/zen/v1.");
 }
 
 void checkAgainst(const Fleet &fleet, const std::vector<const Fleet *> &others) {

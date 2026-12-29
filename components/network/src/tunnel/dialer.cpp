@@ -74,6 +74,8 @@ std::shared_ptr<ProxyRelay::State::Tunnel> ProxyRelay::State::open(
     curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(easy, CURLOPT_BUFFERSIZE, receiveBuffer);
     curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
+    if (const auto shared = loop.share())
+        curl_easy_setopt(easy, CURLOPT_SHARE, shared);
     tunnels[t->id] = t;
     ++(t->warmAttempt ? metrics.background : metrics.foreground).attempts;
     if (!loop.add(easy, [weak = weak_from_this(), id = t->id](CURLcode code) {
@@ -101,6 +103,8 @@ void ProxyRelay::State::dialed(std::uint64_t id, CURLcode code) {
             loop.forget(fd);
             asio::error_code ec;
             t->socket.assign(protocolOf(fd), fd, ec);
+            if (!ec)
+                t->socket.non_blocking(true, ec);
         }
         if (fd == CURL_SOCKET_BAD || !t->socket.is_open())
             code = CURLE_COULDNT_CONNECT;
@@ -159,7 +163,11 @@ bool ProxyRelay::State::exhausted(const Tunnel &t) const {
 }
 
 void ProxyRelay::State::failure(const std::shared_ptr<Tunnel> &t, const std::string &error) {
-    routes.failed(t->claim, error);
+    // A standby dial carries no request: the supply owns proxy health, and pausing the route
+    // here would make the next real request pay for a speculative dial.
+    if (t->session)
+        routes.failed(t->claim, error);
+    ++metrics.routeTrips;
     const auto elapsed = now() - t->started;
     emit("route_failed", t->lease, t->claim.proxy, t->authority, elapsed, error, !t->session);
     if (t->session)
@@ -191,12 +199,16 @@ void ProxyRelay::State::closeTunnel(std::uint64_t id, const std::string &cause) 
         if (const auto s = sessions.find(t->session); s != sessions.end())
             s->second->candidates.erase(id);
     t->retry.cancel();
-    relinquish(t->socket);
+    asio::error_code socketEc;
+    if (t->socket.is_open())
+        t->socket.cancel(socketEc);
     routes.release(t->claim);
     if (t->easy) {
         loop.remove(t->easy);
         curl_easy_cleanup(std::exchange(t->easy, nullptr));
     }
+    if (t->socket.is_open())
+        t->socket.close(socketEc);
     if (!cause.empty() && !t->session) {
         ++metrics.retired;
         metrics.retirements.add(cause);

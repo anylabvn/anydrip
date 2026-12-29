@@ -5,9 +5,11 @@ namespace anydrip {
 OutputConfig OutputConfig::from(const Settings &s) {
     OutputConfig c;
     c.timeoutMs = Tick(s.integer("router.providerCallTimeoutSec")) * 1000;
+    c.firstByteMs = Tick(s.integer("router.firstByteTimeoutSec")) * 1000;
     c.connectMs = s.integer("router.connectMs");
-    // Through the loopback relay, "connected" means a proxy route was found within its budget.
-    c.shieldConnectMs = std::min<Tick>(c.connectMs, s.integer("output.setupBudgetMs"));
+    // Through the loopback relay, "connected" means a proxy route was found within its budget;
+    // the origin connection (including TLS) then gets its own connect budget.
+    c.shieldConnectMs = Tick(s.integer("output.setupBudgetMs")) + c.connectMs;
     c.candidatesPerRequest = s.integer("output.candidatesPerRequest");
     c.retryAfterMaxSec = s.integer("router.retryAfterMaxSec");
     c.graceMs = s.integer("system.shutdownGraceMs");

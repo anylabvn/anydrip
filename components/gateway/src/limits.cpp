@@ -16,6 +16,8 @@ Tick Window::availableAt(const RateLimits &limits, Tick t) {
     trimOld(t);
     if (limits.active && active >= limits.active)
         return never;
+    if (probing)
+        return never;
     Tick at = std::max(t, blocked);
     if (limits.rps && rate(t) >= limits.rps)
         at = std::max(at, hits[hits.size() - std::size_t(limits.rps)] + secondMs);

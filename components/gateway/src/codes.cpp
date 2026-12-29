@@ -1,8 +1,9 @@
 #include "codes.hpp"
+#include <unordered_set>
 
 namespace anydrip {
 std::string safeError(const std::string &error) {
-    static const std::set<std::string> known = {
+    static const std::unordered_set<std::string_view> known = {
         "dns", "tls", "timeout", "connect", "reset", "truncated", "empty", "proxy", "cancelled", "deadline",
         "queue_timeout", "circuit_open", "draining", "overload", "route", "provider_unavailable",
         "provider_disabled", "provider_cooldown", "provider_paused", "provider_proving", "proxy_unavailable",
@@ -19,8 +20,8 @@ std::string safeError(const std::string &error) {
 }
 
 bool localError(const std::string &error) {
-    static const std::set<std::string> local = {"cancelled", "deadline",     "queue_timeout", "circuit_open",
-                                                "draining",  "overload",     "buffer_limit"};
+    static const std::unordered_set<std::string_view> local = {"cancelled", "deadline",     "queue_timeout",
+                                                               "circuit_open", "draining", "overload", "buffer_limit"};
     return local.contains(error);
 }
 } // namespace anydrip

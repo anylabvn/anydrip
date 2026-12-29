@@ -1,4 +1,5 @@
 #include "anydrip/control/fleet/health.hpp"
+#include <unordered_set>
 
 namespace anydrip {
 namespace {
@@ -10,7 +11,7 @@ bool local(const std::string &error) { return raisedLocally(error); }
 } // namespace
 
 bool raisedLocally(const std::string &error) {
-    static const std::set<std::string> codes = {
+    static const std::unordered_set<std::string_view> codes = {
         "cancelled", "deadline", "queue_timeout", "circuit_open", "draining", "overload", "buffer_limit",
         "provider_unavailable", "provider_disabled", "provider_cooldown", "provider_paused", "provider_proving",
         "proxy_unavailable", "unauthorized", "local_capacity", "shutdown", "invalid_candidate"};
@@ -19,7 +20,7 @@ bool raisedLocally(const std::string &error) {
 
 namespace {
 bool transient(const std::string &error) {
-    static const std::set<std::string> codes = {"dns",   "tls",   "timeout", "connect", "reset",
+    static const std::unordered_set<std::string_view> codes = {"dns",   "tls",   "timeout", "connect", "reset",
                                                 "truncated", "empty", "proxy",   "transport"};
     return codes.contains(error);
 }
@@ -31,7 +32,9 @@ bool refusing(const MemberHealth &h) {
 }
 
 void cool(MemberHealth &h, const char *cause, Tick until) {
-    if (refusing(h))
+    if (h.circuit == "paused")
+        return;
+    if (h.circuit == "cooldown" && h.cause == "rate_limit" && std::string_view(cause) != "rate_limit")
         return;
     h.cause = cause;
     h.circuit = "cooldown";

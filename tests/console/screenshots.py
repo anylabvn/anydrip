@@ -2,13 +2,14 @@
 
 python tests/console/screenshots.py OUTPUT_DIR [scenario] [page,page] [WIDTHxHEIGHT,...]
 """
+import os
 import sys
 import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-BASE = "http://127.0.0.1:20240"
+BASE = os.environ.get("ANYDRIP_FIXTURE_BASE", "http://127.0.0.1:20240")
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 PAGES = {
     "overview": "overview", "input": "input", "router": "router", "output": "output", "requests": "requests", "charts": "charts",
