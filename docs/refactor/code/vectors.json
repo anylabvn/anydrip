@@ -1,0 +1,147 @@
+{
+  "repository": "anylabvn/anydrip",
+  "baseline": "c652bfba31118d34f67a17be3cd729f1cec58ce9",
+  "status": "PROPOSED",
+  "cases": [
+    {
+      "id": "A101",
+      "wave": "W01",
+      "read": "components/gateway/src/input/admission.cpp",
+      "action": "Expose queue reason, admission limits, remaining budget and an honest unknown wait when prediction is unavailable. Reserve bounded bytes.",
+      "proof": "Test empty queue, exact cap and one-over. Refusal leaves no reservation. A cancelled request frees its bytes."
+    },
+    {
+      "id": "A102",
+      "wave": "W01",
+      "read": "components/gateway/src/input/scheduler.cpp",
+      "action": "Review queue fairness within configured local limits. Bound waiting and prevent indefinite starvation under mixed work.",
+      "proof": "Replay a fixed burst with slow and fast jobs. Each eligible job executes or receives an explicit deadline outcome."
+    },
+    {
+      "id": "A103",
+      "wave": "W01",
+      "read": "components/gateway/src/input/scheduler.cpp components/gateway/src/input/attempt.cpp",
+      "action": "Define one terminal transition for queued, in-flight and disconnect cancellation. Release callbacks only for the matching generation.",
+      "proof": "Race timeout, completion and two cancellations at the same tick. One terminal event and one release."
+    },
+    {
+      "id": "A104",
+      "wave": "W01",
+      "read": "components/gateway/src/gateway.cpp apps/supervisor/manager.mjs",
+      "action": "Implement bounded drain with admission closed and visible remaining count. Mark unresolved effects interrupted without automatic resend.",
+      "proof": "Restart during a synthetic long request. No new admission during drain and no fabricated success on restart."
+    },
+    {
+      "id": "A105",
+      "wave": "W01",
+      "read": "components/core/src/metrics.cpp",
+      "action": "Define mutually exclusive end states, an in-flight gauge and separate attempt counters with process start time.",
+      "proof": "Verify admitted equals terminal plus outstanding across a deterministic run. A restart shows a new epoch."
+    },
+    {
+      "id": "A201",
+      "wave": "W02",
+      "read": "components/gateway/src/inspect/sse_events.cpp",
+      "action": "Recognize complete events, pending fields, declared completion and explicit errors independently. Bound unfinished event data.",
+      "proof": "Split UTF-8 and CRLF at every boundary. A missing required terminator is incomplete. A comment is never content."
+    },
+    {
+      "id": "A202",
+      "wave": "W02",
+      "read": "components/gateway/src/inspect/json_check.cpp components/gateway/src/inspect/classify.cpp",
+      "action": "Validate the declared response shape and media type with separate invalid, empty, unsupported and upstream-error states.",
+      "proof": "Test empty 204, malformed 200, structured denial and legitimate empty content. Preserve meaningful status without raw bodies."
+    },
+    {
+      "id": "A203",
+      "wave": "W02",
+      "read": "components/gateway/src/input/completion.cpp",
+      "action": "Apply one explicit replay decision with method, opt-out, prior delivery, effect certainty, allowed attempts and remaining deadline. Stop on denial.",
+      "proof": "Simulate an accepted POST with lost acknowledgment and a stream cut after one byte. Both yield one upstream effect. Honor rate-limit wait."
+    },
+    {
+      "id": "A204",
+      "wave": "W02",
+      "read": "components/gateway/src/exchange.cpp components/gateway/src/input/config.cpp",
+      "action": "Declare bounded buffering and commit behavior for passthrough, initial, full and adaptive. Expose when a guarantee cannot be provided.",
+      "proof": "Cross the configured byte bound with a slow consumer. Never silently change a full-response promise or merge two attempts."
+    },
+    {
+      "id": "A205",
+      "wave": "W02",
+      "read": "components/network/src/errors.cpp components/network/src/telemetry.cpp",
+      "action": "Expose typed local connect, first-byte, idle and overall timeout categories without copying request contents.",
+      "proof": "Inject each timeout separately in loopback. A local deadline cannot be exceeded by a nested wait."
+    },
+    {
+      "id": "A301",
+      "wave": "W03",
+      "read": "apps/console/pages/requests.js apps/console/pages/trace.js",
+      "action": "Present a per-request timeline from admission through terminal state with evidence age, wait reason, delivery boundary and cancellation result.",
+      "proof": "A user can distinguish local queue, upstream wait and partial delivery by one reference. Missing stages stay unknown."
+    },
+    {
+      "id": "A302",
+      "wave": "W03",
+      "read": "apps/console/pages/charts.js docs/architecture.md",
+      "action": "Expose sample window, process epoch and unavailable data. Plot queue and execution latency separately from first byte.",
+      "proof": "A process restart breaks the series. An empty period does not display zero latency."
+    },
+    {
+      "id": "A303",
+      "wave": "W03",
+      "read": "apps/console/config/validate.js config/settings.schema.json",
+      "action": "Show a schema-driven before and after, units, cross-field errors, pending restart and revert draft. Retain invalid edits locally.",
+      "proof": "Supply inconsistent deadlines and a stale revision. No partial save or lost edits. Redact sensitive values."
+    },
+    {
+      "id": "A304",
+      "wave": "W03",
+      "read": "components/control/src/ops/settings.cpp components/storage/src/settings_store.cpp",
+      "action": "Bind validated settings to a revision and atomically persist with recoverable error on contention.",
+      "proof": "Two edits from the same revision result in one save and one explicit conflict. Locked database leaves prior values intact."
+    },
+    {
+      "id": "A305",
+      "wave": "W03",
+      "read": "components/integrations/src/redaction.cpp components/control/src/ops/observe.cpp",
+      "action": "Use an allowlist for local case summaries. Include versions, terminal categories and steps tried with preview and retention information.",
+      "proof": "Synthetic secret markers in nested headers, URLs and error strings never appear in the support file."
+    },
+    {
+      "id": "A401",
+      "wave": "W04",
+      "read": "apps/supervisor/network.mjs",
+      "action": "Distinguish configured endpoint, port conflict and actual child readiness. Never terminate an unrelated process.",
+      "proof": "Bind a fixture port in advance. Show a conflict, leave the owner untouched and close only owned handles."
+    },
+    {
+      "id": "A402",
+      "wave": "W04",
+      "read": "apps/supervisor/manager.mjs apps/supervisor/child-process.mjs",
+      "action": "Bound restart attempts, expose failure reason and preserve explicit operator stop through delayed callbacks.",
+      "proof": "Crash a synthetic child repeatedly. A requested stop cancels pending starts and orphaned watchers."
+    },
+    {
+      "id": "A403",
+      "wave": "W04",
+      "read": "apps/supervisor/releases-state.mjs",
+      "action": "Model staged local artifacts, compatibility, readiness and previous selection. Promote only after a health check.",
+      "proof": "Interrupt a local staged update. Reopen the previous artifact and configuration without fetching a new release."
+    },
+    {
+      "id": "A404",
+      "wave": "W04",
+      "read": "tests/integration/managed.py docs/architecture.md",
+      "action": "Replace stale package assumptions with explicit artifact and fixture paths. Exercise only isolated startup, readiness and shutdown.",
+      "proof": "Run from a path with spaces and missing optional assets. Missing required files produce a concrete startup diagnosis."
+    },
+    {
+      "id": "A405",
+      "wave": "W04",
+      "read": "docker/README.md docker/docker-compose.yml",
+      "action": "Use a minimal offline container fixture to check writable state, local-only admin visibility, persistence and clean shutdown. Keep external services disabled.",
+      "proof": "Reopen an isolated volume, then try a read-only copy. Report the permission problem without modifying the original."
+    }
+  ]
+}
