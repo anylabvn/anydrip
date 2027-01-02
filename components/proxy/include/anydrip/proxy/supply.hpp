@@ -10,7 +10,7 @@
 
 namespace anydrip {
 struct ProxyView {
-    std::string url, protocol;
+    std::string url, protocol, exitIp;
     ProxyState state = ProxyState::Unchecked;
     const char *reason = ""; // a literal from classify: no allocation per record
     Tick checkedAt = 0;   // last probe of this proxy
@@ -82,7 +82,7 @@ class Supply {
     void fetchDue();
     void fetchFinished(const std::string &name, const std::string &revision, std::string data, std::string error);
     void checkDue();
-    void startCheck(const ProxyRecord &record);
+    void startCheck(const ProxyRecord &record, bool provider);
     void searchNow(); // forget the backoff: something relevant changed
     void searchFellShort();
     void checkFinished(const std::string &url, Tick addedAt, const ProxyCheck &check);
@@ -101,6 +101,9 @@ class Supply {
     mutable int usableCache = 0;
     mutable Tick usableUntil = 0;
     mutable bool usableDirty = true;
+    // Usable proxies whose quota the AI service itself confirmed; a provider request is only spent
+    // while fewer than demand (need + reserve) are confirmed.
+    mutable int quotaConfirmedCache = 0;
     mutable bool snapshotDirty = true;
     mutable Tick snapshotUntil = 0;
     mutable int snapshotTotal = 0, snapshotUsable = 0;
@@ -118,6 +121,7 @@ class Supply {
     std::map<std::string, ProxyRecord> records;
     std::map<std::string, J> feeds;
     std::set<std::string> checking, fetching;
+    std::set<std::string> confirming; // checking, with the provider request (quota proof) included
     std::unordered_set<std::string> dirtyRecords;
     std::vector<PendingCheck> keepQueue, spareQueue;
     std::size_t keepPos = 0, sparePos = 0;

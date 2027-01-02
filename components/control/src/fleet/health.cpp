@@ -1,5 +1,6 @@
 #include "anydrip/control/fleet/health.hpp"
 #include <unordered_set>
+#include "anydrip/proxy/state.hpp"
 
 namespace anydrip {
 namespace {
@@ -80,8 +81,11 @@ HealthEffect applyOutcome(MemberHealth &h, const OutputOutcome &outcome, const R
     if (status == tooManyRequests || outcome.error == "quota") {
         ++h.failures;
         h.consecutive = 0; // the wait is the whole answer here; earlier errors are not a trend
+        // The free tier refills at UTC midnight; Retry-After is jittered by the service and can
+        // only lengthen the wait, never shorten it below the next reset.
         cool(h, "rate_limit",
-             at + std::max<Tick>(recovery.rateLimitWaitSec * msPerSecond, outcome.retryAfterMs));
+             at + std::max<Tick>({recovery.rateLimitWaitSec * msPerSecond, outcome.retryAfterMs,
+                                  msUntilUtcMidnight(at)}));
         return HealthEffect::RateLimited;
     }
     if (outcome.error.empty() && status >= firstSuccess && status < firstClientError) {

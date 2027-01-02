@@ -23,6 +23,11 @@ struct ProxyRecord {
     std::vector<std::string> sources;
     bool allowed = false, blocked = false, quarantined = false, due = false;
     Tick checkedAt = 0, verifiedAt = 0, cooldownUntil = 0, addedAt = 0;
+    Tick quotaAt = 0; // last check that passed through the AI service itself: its quota was proven
+    std::string exitIp; // public address the proxy exits from, as the exit-IP check last saw it
+    // Times a probe went out after the quota wait and the service still answered "limit reached":
+    // the reset was pushed back, so the exit is flagged instead of being retried every day.
+    int resetAttempts = 0;
     int failures = 0, wins = 0, trafficFailures = 0, passed = 0, total = 0, ms = 0, avgMs = 0;
     std::string error;
 
@@ -42,7 +47,16 @@ struct ProxyPolicy {
     std::set<std::string, std::less<>> protocols; // transparent: classify looks up a string_view
     Tick freshMs = 0;
     int quarantineAfter = 1, recoveryWins = 1;
+    // The free tier refills at UTC midnight, so a quota wait that only trusted Retry-After would come
+    // back too early; the network-level abuse block has no published expiry at all, so it gets its
+    // own, much longer wait, and an exit that answered the re-probe after its wait with the same
+    // refusal twice is treated as permanently flagged.
+    Tick resetMarginMs = 0, blockCooldownMs = 0;
+    int resetAttemptsToFlag = 2;
 };
+
+// Milliseconds from `at` to the next UTC midnight: the free-tier quota window is a fixed UTC day.
+Tick msUntilUtcMidnight(Tick at);
 
 struct ProxyCheck {
     bool ok = false;
@@ -51,6 +65,9 @@ struct ProxyCheck {
     int ms = 0;
     bool rateLimited = false; // the provider refused this exit IP (429): cool it for the wait
     Tick cooldownMs = 0;
+    bool networkBlocked = false; // provider 403: the exit network is flagged for abuse, not out of quota
+    bool quota = false;          // the provider itself answered: this exit still has quota
+    std::string exitIp;          // address the exit-IP echo returned through this proxy, if any
 };
 
 struct ProxyVerdict {

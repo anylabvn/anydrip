@@ -228,6 +228,7 @@ const std::vector<ProxyView> &Supply::views() const {
         auto &view = viewsCache[i];
         view.url = record->url;
         view.protocol.assign(record->url, 0, record->url.find(':'));
+        view.exitIp = record->exitIp;
         view.state = verdict.state;
         view.reason = verdict.reason;
         view.checkedAt = record->checkedAt;

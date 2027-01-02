@@ -18,7 +18,11 @@ SupplyConfig SupplyConfig::from(const Settings &settings, const std::string &pro
     c.policy.freshMs = settings.integer("proxy.freshSec") * msPerSecond;
     c.policy.quarantineAfter = settings.integer("proxy.failuresToDisable");
     c.policy.recoveryWins = settings.integer("proxy.passesToRestore");
+    c.policy.resetMarginMs = settings.integer("proxy.resetMarginSec") * msPerSecond;
+    c.policy.blockCooldownMs = settings.integer("proxy.blockCooldownSec") * msPerSecond;
+    c.policy.resetAttemptsToFlag = settings.integer("proxy.resetAttemptsToFlag");
     c.probeUrl = probeOverride.empty() ? settings.text("proxy.checkUrl") : probeOverride;
+    c.exitIpUrl = settings.text("proxy.exitIpUrl");
     c.checkProvider = settings.flag("proxy.checkProvider");
     c.reserve = settings.integer("proxy.reserve");
     c.checkConcurrency = settings.integer("proxy.checkConcurrency");

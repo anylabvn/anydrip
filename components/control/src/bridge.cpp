@@ -115,6 +115,9 @@ std::vector<const Member *> candidatesFor(ControlContext &c, const FleetState &s
             continue;
         if (member.health.circuit == "cooldown" && member.health.until > at)
             continue;
+        // Its exit spent the day's (or the hour's) request budget: any call would be refused.
+        if (c.reconciler->budgetExhausted(member.id))
+            continue;
         // A member with no route (its proxy cooled, quarantined or blocked) is out of rotation.
         if (!fleet.direct() && c.reconciler->routes(member.id).empty())
             continue;

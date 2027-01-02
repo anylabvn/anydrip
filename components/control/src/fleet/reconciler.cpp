@@ -48,6 +48,12 @@ ReconcilerConfig ReconcilerConfig::from(const Settings &settings, const std::str
     c.routerTimeoutMs = settings.integer("router.apiTimeoutMs");
     c.latencySamples = settings.integer("system.recentItems");
     c.probeTimeoutMs = settings.integer("fleet.probeTimeoutSec") * second;
+    c.dailyBudget = settings.integer("fleet.dailyBudget");
+    c.hourlyBudget = settings.integer("fleet.hourlyBudget");
+    c.budgetReserve = settings.integer("fleet.budgetReserve");
+    c.stormPercent = settings.integer("fleet.stormPercent");
+    c.stormMinExits = settings.integer("fleet.stormMinExits");
+    c.stormWindowMs = settings.integer("fleet.stormWindowSec") * second;
     return c;
 }
 

@@ -30,6 +30,25 @@ bool keepBinding(const Fleet &fleet, const Member &member, const Views &views, c
 }
 } // namespace
 
+// Address block an exit belongs to: the /24 of an IPv4 address, the /64 of an IPv6 one. The AI
+// service flags whole networks, so several members behind one block share the risk of one of them.
+std::string subnetKey(const std::string &ip) {
+    if (ip.empty())
+        return {};
+    if (ip.find('.') != std::string::npos) {
+        const auto third = ip.find('.', ip.find('.', ip.find('.') + 1) + 1);
+        return third == std::string::npos ? ip : ip.substr(0, third);
+    }
+    std::size_t start = 0;
+    for (int group = 0; group < 4; ++group) {
+        const auto colon = ip.find(':', start);
+        if (colon == std::string::npos)
+            return ip; // a shortened form: compare the whole address instead of guessing
+        start = colon + 1;
+    }
+    return ip.substr(0, start - 1);
+}
+
 int proxyNeed(const std::map<std::string, FleetState> &fleets) {
     int need = 0;
     for (const auto &[_, state] : fleets) {
@@ -67,6 +86,15 @@ bool bindProxies(std::map<std::string, FleetState> &fleets, const std::vector<Pr
     bool changed = false;
     std::set<std::string> exclusive;
     std::map<std::string, int> shared;
+    // Two members behind one exit address share its quota bucket and one network block risks a
+    // shared flag, so a bound exit and a full subnet are not handed out again.
+    std::set<std::string> takenExits;
+    std::map<std::string, int> subnetCount;
+    for (const auto &[url, view] : views)
+        if (!view->exitIp.empty()) {
+            takenExits.insert(view->exitIp);
+            ++subnetCount[subnetKey(view->exitIp)];
+        }
     auto drop = [&](Member &m) {
         m.proxy.clear();
         changed = true;
@@ -117,6 +145,11 @@ bool bindProxies(std::map<std::string, FleetState> &fleets, const std::vector<Pr
                             view->url == member.avoid || exclusive.contains(view->url) ||
                             (fleet.exclusive() && shared.contains(view->url)))
                             continue;
+                        if (!view->exitIp.empty() &&
+                            (takenExits.contains(view->exitIp) ||
+                             (defaults.subnetCap > 0 &&
+                              subnetCount[subnetKey(view->exitIp)] >= defaults.subnetCap)))
+                            continue;
                         if (!best || shared[view->url] < shared[best->url])
                             best = view;
                         if (fleet.exclusive())
@@ -127,6 +160,10 @@ bool bindProxies(std::map<std::string, FleetState> &fleets, const std::vector<Pr
                     member.proxy = best->url;
                     member.avoid.clear();
                     changed = true;
+                    if (!best->exitIp.empty()) {
+                        takenExits.insert(best->exitIp);
+                        ++subnetCount[subnetKey(best->exitIp)];
+                    }
                     if (fleet.exclusive())
                         exclusive.insert(best->url);
                     else

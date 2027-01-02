@@ -7,8 +7,44 @@ namespace {
 constexpr long probeNoContent = 204;               // probe contract: empty success
 constexpr std::string_view probeBody = "anydrip-ok"; // probe contract: success body
 
-ProxyCheck runProbe(const std::string &probe, const std::string &proxy, int timeoutMs,
-                    const ProviderProbe &provider) {
+// What the AI service's refusal actually says. A free-tier 429 is one status for two different
+// things (the exit spent its daily quota, or the request failed the client-shape gate), and a 403
+// is either the network-level abuse block or a shape refusal, so the body decides the reaction.
+enum class Refusal { None, Quota, Throttle, ShapeGate, NetworkAbuse };
+
+Refusal classifyRefusal(const Result &response, bool keyed) {
+    const auto body = lower(response.data);
+    if (response.status == 429) {
+        // FreeUsageLimitError is the free tier's daily quota (its message mentions OpenCode too);
+        // a generic RateLimitError is a throttle and says nothing about the day's quota.
+        if (body.find("freeusagelimiterror") != std::string::npos ||
+            body.find("free usage limit") != std::string::npos)
+            return Refusal::Quota;
+        return Refusal::Throttle;
+    }
+    if (response.status != 403 || keyed)
+        return Refusal::None;
+    if (body.find("from within opencode") != std::string::npos)
+        return Refusal::ShapeGate; // the request, not this exit, was refused
+    return Refusal::NetworkAbuse; // "abusive traffic from this IP", abuse traffic detected, ...
+}
+
+// The echo endpoint answers with the caller's public address as plain text. Anything that is not
+// one address (an error page, a JSON blob) is ignored rather than guessed at.
+std::string parseExitIp(const std::string &data, bool &valid) {
+    const auto text = trim(data);
+    valid = false;
+    if (text.empty() || text.size() > 45)
+        return {};
+    for (const char c : text)
+        if (!std::isxdigit(static_cast<unsigned char>(c)) && c != '.' && c != ':')
+            return {};
+    valid = text.find('.') != std::string::npos || text.find(':') != std::string::npos;
+    return valid ? text : std::string();
+}
+
+ProxyCheck runProbe(const std::string &probe, const std::string &exitUrl, const std::string &proxy,
+                    int timeoutMs, const ProviderProbe &provider) {
     ProxyCheck check;
     if (provider.active()) {
         // A dead proxy fails the cheap connectivity probe first; only a live exit address is
@@ -21,6 +57,17 @@ ProxyCheck runProbe(const std::string &probe, const std::string &proxy, int time
                 check.error = reach.error.empty() ? "probe_mismatch" : reach.error;
                 check.ok = false;
                 return check;
+            }
+        }
+        if (!exitUrl.empty()) {
+            // The public address this exit shows the world, before any provider request: two
+            // proxies behind one exit share a single quota bucket.
+            const Result echo = fetch(exitUrl, std::min(timeoutMs, 4000), proxy);
+            if (echo.error.empty() && echo.status >= 200 && echo.status < 300) {
+                bool valid = false;
+                const auto address = parseExitIp(echo.data, valid);
+                if (valid)
+                    check.exitIp = address;
             }
         }
         auto headers = provider.headers;
@@ -38,17 +85,38 @@ ProxyCheck runProbe(const std::string &probe, const std::string &proxy, int time
         }
         check.ms = int(elapsed);
         check.error = response.error;
-        if (response.status == 429 || (response.status == 403 && !provider.keyed)) {
-            // The AI service refused this exit IP: the proxy works but cannot serve the fleet now.
+        switch (classifyRefusal(response, provider.keyed)) {
+        case Refusal::Quota:
+            // The exit spent its daily free quota; the proxy itself works.
+            check.rateLimited = true;
+            check.cooldownMs = retryAfter; // jittered by the service: only a floor, not the reset
+            check.error = "rate_limited";
+            return check;
+        case Refusal::Throttle:
+            // A generic throttle: cool the proxy for the wait it was given, no quota verdict.
             check.rateLimited = true;
             check.cooldownMs = std::max(provider.rateLimitWaitMs, retryAfter);
             check.error = "rate_limited";
             return check;
+        case Refusal::NetworkAbuse:
+            // The network-level abuse block: this exit cannot be used, and it does not heal with
+            // the next quota day, so it gets the long quarantine instead of the quota wait.
+            check.networkBlocked = true;
+            check.error = "network_blocked";
+            return check;
+        case Refusal::ShapeGate:
+            // Our own request shape was refused: no evidence about this proxy either way.
+            check.refused = true;
+            check.error = "shape_gate";
+            return check;
+        case Refusal::None:
+            break;
         }
         check.refused = response.status == 401 || response.status == 403;
         if (check.error.empty() && (response.status < 200 || response.status >= 300))
             check.error = "http_" + std::to_string(response.status);
         check.ok = check.error.empty();
+        check.quota = check.ok;
         return check;
     }
     const Result response = fetch(probe, timeoutMs, proxy);
@@ -62,17 +130,20 @@ ProxyCheck runProbe(const std::string &probe, const std::string &proxy, int time
 }
 } // namespace
 
-void Supply::startCheck(const ProxyRecord &record) {
+void Supply::startCheck(const ProxyRecord &record, bool provider) {
     checking.insert(record.url);
-    const bool provider = config.checkProvider && providerProbe.active();
+    const bool spendProvider = provider && config.checkProvider && providerProbe.active();
+    if (spendProvider)
+        confirming.insert(record.url);
     asio::post(*checkWorkers, [this, url = record.url, addedAt = record.addedAt, probe = config.probeUrl,
-                               providerProbe = provider ? this->providerProbe : ProviderProbe{},
+                               exitUrl = config.exitIpUrl,
+                               providerProbe = spendProvider ? this->providerProbe : ProviderProbe{},
                                timeout = config.probeTimeoutMs, flag = alive, post = hooks.post] {
         if (!*flag)
             return;
         ProxyCheck check;
         try {
-            check = runProbe(probe, url, timeout, providerProbe);
+            check = runProbe(probe, exitUrl, url, timeout, providerProbe);
         } catch (...) {
             check.error = "probe_failed";
         }
@@ -97,7 +168,7 @@ void Supply::checkDue() {
         scanDirty = false;
         const auto &rules = policy();
         const auto at = epoch();
-        int usable = 0;
+        int usable = 0, quotaConfirmed = 0;
         Tick next = steady + scanCapMs, usableNext = steady + scanCapMs;
         auto consider = [&](Tick when) {
             const Tick delta = when > at ? when - at : 0;
@@ -112,6 +183,7 @@ void Supply::checkDue() {
             const auto state = classify(record, rules, at).state;
             if (state == ProxyState::Usable) {
                 ++usable;
+                quotaConfirmed += record.quotaAt > 0;
                 const Tick expires = record.verifiedAt + rules.freshMs;
                 if (expires > at)
                     usableNext = std::min(usableNext, steady + expires - at);
@@ -153,6 +225,7 @@ void Supply::checkDue() {
             }
         }
         usableCache = usable;
+        quotaConfirmedCache = quotaConfirmed;
         usableUntil = usableNext;
         usableDirty = false;
         nextScanAt = next;
@@ -172,6 +245,20 @@ void Supply::checkDue() {
     }
     const int demand = need ? need + config.reserve : 0;
     const bool enough = usableCache >= demand;
+    // A provider request spends one unit of that IP's daily free quota, so only the proxies the
+    // pool will actually put to work (need + reserve) are confirmed with it: everything else is
+    // checked with the free reach probe, and a bound member's first real request is the proof.
+    int confirmLeft = config.checkProvider && providerProbe.active()
+                          ? std::max(0, demand - quotaConfirmedCache - int(confirming.size()))
+                          : 0;
+    auto confirm = [&](const ProxyRecord &record) {
+        if (record.due)
+            return true; // a recheck someone asked for always asks the service itself
+        if (confirmLeft <= 0 || record.quotaAt)
+            return false;
+        --confirmLeft;
+        return true;
+    };
     bool startedKeep = false;
     if (keepPos < keepQueue.size()) {
         const auto &rules = policy();
@@ -192,7 +279,7 @@ void Supply::checkDue() {
                                   state == ProxyState::Suspect);
             if (!record.due && !recheck)
                 continue;
-            startCheck(record);
+            startCheck(record, confirm(record));
             startedKeep = true;
         }
     }
@@ -219,7 +306,7 @@ void Supply::checkDue() {
             it->second.due)
             continue;
         ++roundStarted;
-        startCheck(it->second);
+        startCheck(it->second, confirm(it->second));
     }
     if (checking.empty() && fetching.empty())
         searchFellShort();
@@ -229,6 +316,7 @@ void Supply::checkDue() {
 
 void Supply::checkFinished(const std::string &url, Tick addedAt, const ProxyCheck &check) {
     checking.erase(url);
+    confirming.erase(url);
     auto it = records.find(url);
     const bool cacheValid = !usableDirty;
     // Removed (and possibly added again) while the probe was running.
@@ -236,6 +324,7 @@ void Supply::checkFinished(const std::string &url, Tick addedAt, const ProxyChec
         const auto &rules = policy();
         const auto at = epoch();
         const auto before = classify(it->second, rules, at).state;
+        const bool hadQuota = it->second.quotaAt > 0;
         applyCheck(it->second, check, rules, at);
         checkedRecently.push_back(now());
         persistLater(it->second);
@@ -245,6 +334,8 @@ void Supply::checkFinished(const std::string &url, Tick addedAt, const ProxyChec
                 --usableCache;
             if (before != ProxyState::Usable && after == ProxyState::Usable)
                 ++usableCache;
+            if (hadQuota != (it->second.quotaAt > 0))
+                quotaConfirmedCache += it->second.quotaAt > 0 ? 1 : -1;
             const Tick steady = now();
             if (after == ProxyState::Usable) {
                 const Tick expires = it->second.verifiedAt + rules.freshMs;

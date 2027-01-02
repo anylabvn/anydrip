@@ -19,6 +19,7 @@ struct ProviderProbe {
 struct SupplyConfig {
     ProxyPolicy policy; // trustedSources is filled from the stored sources
     std::string probeUrl;
+    std::string exitIpUrl; // echo endpoint that returns the exit address; empty: skip that check
     bool checkProvider = false; // check proxies with the fleet's AI service instead of probeUrl
     int reserve = 0, checkConcurrency = 1, probeTimeoutMs = 0;
     int checkBatch = 1, fetchConcurrency = 1, fetchTimeoutMs = 0, maxEntries = 0;

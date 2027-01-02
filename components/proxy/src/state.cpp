@@ -1,10 +1,19 @@
 #include "anydrip/proxy/state.hpp"
 
 namespace anydrip {
+namespace {
+constexpr Tick dayMs = 86400000;
+}
+Tick msUntilUtcMidnight(Tick at) {
+    const Tick left = dayMs - at % dayMs;
+    return left == dayMs ? 0 : left;
+}
+
 J ProxyRecord::json() const {
     return {{"sources", sources},      {"allowed", allowed},          {"blocked", blocked},
             {"quarantined", quarantined}, {"due", due},               {"checkedAt", checkedAt},
             {"verifiedAt", verifiedAt},   {"cooldownUntil", cooldownUntil}, {"addedAt", addedAt},
+            {"quotaAt", quotaAt},         {"resetAttempts", resetAttempts}, {"exitIp", exitIp},
             {"failures", failures},       {"wins", wins},             {"trafficFailures", trafficFailures},
             {"passed", passed},           {"total", total},           {"ms", ms},
             {"avgMs", avgMs},             {"error", error}};
@@ -42,6 +51,9 @@ ProxyRecord ProxyRecord::from(std::string url, const J &stored) {
     r.verifiedAt = stored.value("verifiedAt", Tick(0));
     r.cooldownUntil = stored.value("cooldownUntil", Tick(0));
     r.addedAt = stored.value("addedAt", Tick(0));
+    r.quotaAt = stored.value("quotaAt", Tick(0));
+    r.resetAttempts = stored.value("resetAttempts", 0);
+    r.exitIp = str(stored, "exitIp");
     r.trafficFailures = stored.value("trafficFailures", 0);
     return r;
 }
@@ -81,7 +93,11 @@ ProxyVerdict classify(const ProxyRecord &r, const ProxyPolicy &policy, Tick at) 
     if (!admitted(r, policy))
         return {ProxyState::Unadmitted, "Chính sách nhận proxy chưa chấp nhận proxy này."};
     if (r.cooldownUntil > at)
-        return {ProxyState::Cooling, "Lưu lượng thật báo lỗi kết nối, proxy đang chờ kiểm tra lại."};
+        return {ProxyState::Cooling, r.error == "network_blocked"
+                                         ? "Dịch vụ AI đang chặn địa chỉ mạng của proxy này, chờ kiểm tra lại."
+                                     : r.error == "rate_limited"
+                                         ? "Hết lượt dùng miễn phí của địa chỉ IP này, chờ cửa sổ ngày sau."
+                                         : "Lưu lượng thật báo lỗi kết nối, proxy đang chờ kiểm tra lại."};
     if (r.quarantined)
         return {ProxyState::Quarantine, "Kiểm tra lỗi liên tiếp nhiều lần."};
     if (!r.total && !r.verifiedAt)
@@ -99,13 +115,37 @@ void applyCheck(ProxyRecord &r, const ProxyCheck &check, const ProxyPolicy &poli
     r.checkedAt = at;
     r.ms = check.ms;
     r.error = check.ok ? "" : check.error;
-    if (check.rateLimited) {
-        // The provider answered 429 through this exit: the proxy is healthy but its quota is
-        // spent, so it leaves the pool until the wait it was given is over.
+    if (!check.exitIp.empty() && check.exitIp != r.exitIp) {
+        // Another exit address is another quota bucket, not a continuation of the old one.
+        r.exitIp = check.exitIp;
+        r.quotaAt = 0;
+        r.resetAttempts = 0;
+    }
+    if (check.rateLimited || check.networkBlocked) {
+        // The AI service refused this exit IP: the proxy works but cannot serve the fleet now.
+        // A 429 is the daily free quota: the server's Retry-After is jittered and cannot be
+        // trusted as the reset time, so the wait always reaches the next UTC midnight. A 403 is
+        // the network-level abuse block, which does not come back with the next day: it gets its
+        // own long wait, and an exit that answers the re-probe after a wait with the same refusal
+        // twice is flagged for good instead of being retried every day.
         r.verifiedAt = 0;
         r.wins = 0;
-        r.error = "rate_limited";
-        r.cooldownUntil = std::max(r.cooldownUntil, at + check.cooldownMs);
+        r.quotaAt = 0;
+        const bool blocked = check.networkBlocked;
+        r.error = blocked ? "network_blocked" : "rate_limited";
+        Tick wait = check.cooldownMs;
+        if (blocked) {
+            wait = std::max(wait, policy.blockCooldownMs);
+        } else {
+            if (r.cooldownUntil && r.cooldownUntil <= at)
+                ++r.resetAttempts; // the previous wait ended and the limit is still there
+            wait = std::max(wait, msUntilUtcMidnight(at) + policy.resetMarginMs);
+            if (r.resetAttempts >= policy.resetAttemptsToFlag) {
+                r.quarantined = true;
+                wait = std::max(wait, policy.blockCooldownMs);
+            }
+        }
+        r.cooldownUntil = std::max(r.cooldownUntil, at + wait);
         r.due = r.cooldownUntil > at; // recheck as soon as the wait ends, not after recheckMs
         return;
     }
@@ -117,13 +157,17 @@ void applyCheck(ProxyRecord &r, const ProxyCheck &check, const ProxyPolicy &poli
         ++r.wins;
         r.avgMs = r.avgMs > 0 ? (r.avgMs * 3 + check.ms + 2) / 4 : check.ms;
         r.failures = 0;
+        r.resetAttempts = 0;
         r.verifiedAt = at;
+        if (check.quota)
+            r.quotaAt = at;
         if (r.quarantined && r.wins >= policy.recoveryWins)
             r.quarantined = false;
         return;
     }
     ++r.failures;
     r.wins = 0;
+    r.quotaAt = 0;
     if (r.failures >= policy.quarantineAfter)
         r.quarantined = true;
 }
@@ -135,6 +179,7 @@ void applyTrafficFailure(ProxyRecord &r, int threshold, Tick cooldownMs, Tick at
     r.trafficFailures = 0;
     r.cooldownUntil = std::max(r.cooldownUntil, at + cooldownMs);
     r.verifiedAt = 0; // the old proof no longer holds
+    r.quotaAt = 0;    // live traffic went through it since the last proof
 }
 
 void applyTrafficSuccess(ProxyRecord &r) { r.trafficFailures = 0; }
@@ -144,6 +189,7 @@ void allowProxy(ProxyRecord &r) {
     r.blocked = false;
     r.quarantined = false;
     r.failures = 0;
+    r.resetAttempts = 0;
     r.cooldownUntil = 0;
     r.due = true;
 }
