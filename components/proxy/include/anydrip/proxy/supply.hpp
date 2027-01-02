@@ -11,6 +11,8 @@
 namespace anydrip {
 struct ProxyView {
     std::string url, protocol, exitIp;
+    bool quota = false;   // the AI service answered through it: it belongs to the quota pool
+    Tick recoverAt = 0;   // cooling or blocked: when it is checked again
     ProxyState state = ProxyState::Unchecked;
     const char *reason = ""; // a literal from classify: no allocation per record
     Tick checkedAt = 0;   // last probe of this proxy
@@ -109,6 +111,7 @@ class Supply {
     mutable Tick snapshotUntil = 0;
     mutable int snapshotTotal = 0, snapshotUsable = 0;
     mutable J snapshotByState, snapshotByProtocol, snapshotUsableByProtocol, snapshotBySource;
+    mutable J snapshotPools; // alive / quota / cooling / blocked counts
     mutable bool candidatesCache = false;
     mutable Tick candidatesUntil = 0;
     mutable bool candidatesDirty = true;

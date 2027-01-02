@@ -139,7 +139,10 @@ bool bindProxies(std::map<std::string, FleetState> &fleets, const std::vector<Pr
                 for (auto &member : state.members) {
                     if (member.retiring || !member.proxy.empty() || member.health.frozen())
                         continue;
-                    const ProxyView *best = nullptr;
+                    // A proxy the AI service already answered through (the quota pool) is worth
+                    // more than one that only reaches the internet, so it wins the binding.
+                    const ProxyView *best = nullptr, *quotaBest = nullptr;
+                    int bestLoad = 0, quotaLoad = 0;
                     for (const auto *view : bindableViews) {
                         if (!protocolAllowed(fleet, view->protocol) ||
                             view->url == member.avoid || exclusive.contains(view->url) ||
@@ -150,11 +153,21 @@ bool bindProxies(std::map<std::string, FleetState> &fleets, const std::vector<Pr
                              (defaults.subnetCap > 0 &&
                               subnetCount[subnetKey(view->exitIp)] >= defaults.subnetCap)))
                             continue;
-                        if (!best || shared[view->url] < shared[best->url])
+                        const auto load = shared.find(view->url);
+                        const int uses = load == shared.end() ? 0 : load->second;
+                        if (!best || uses < bestLoad) {
                             best = view;
-                        if (fleet.exclusive())
+                            bestLoad = uses;
+                        }
+                        if (view->quota && (!quotaBest || uses < quotaLoad)) {
+                            quotaBest = view;
+                            quotaLoad = uses;
+                        }
+                        if (fleet.exclusive() && quotaBest)
                             break;
                     }
+                    if (quotaBest)
+                        best = quotaBest;
                     if (!best)
                         continue;
                     member.proxy = best->url;

@@ -76,7 +76,13 @@ J Supply::list(const J &query) const {
         const auto &row = rows[i];
         const auto &record = *row.record;
         const auto &names = record.sources;
+        const auto tags = tagsOf(record, rules, at);
         page.push_back({{"id", record.url},
+                        {"alive", tags.alive},
+                        {"quota", tags.quota},
+                        {"cooling", tags.cooling},
+                        {"blocked", tags.blocked},
+                        {"recoverAt", tags.recoverAt},
                         {"url", record.url},
                         {"protocol", std::string(row.protocol)},
                         {"state", row.stateText},

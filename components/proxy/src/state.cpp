@@ -110,6 +110,22 @@ ProxyVerdict classify(const ProxyRecord &r, const ProxyPolicy &policy, Tick at) 
     return {ProxyState::Usable, "Đã kiểm tra đạt."};
 }
 
+ProxyTags tagsOf(const ProxyRecord &r, const ProxyPolicy &policy, Tick at) {
+    ProxyTags tags;
+    const auto state = classify(r, policy, at).state;
+    tags.alive = state == ProxyState::Usable || state == ProxyState::Stale;
+    tags.quota = tags.alive && r.quotaAt > 0;
+    if (state == ProxyState::Cooling) {
+        tags.cooling = r.error == "rate_limited";
+        tags.blocked = r.error == "network_blocked";
+        tags.recoverAt = r.cooldownUntil;
+    } else if (state == ProxyState::Quarantine) {
+        tags.blocked = true;
+        tags.recoverAt = r.cooldownUntil > at ? r.cooldownUntil : 0;
+    }
+    return tags;
+}
+
 void applyCheck(ProxyRecord &r, const ProxyCheck &check, const ProxyPolicy &policy, Tick at) {
     r.due = false;
     r.checkedAt = at;
@@ -182,7 +198,11 @@ void applyTrafficFailure(ProxyRecord &r, int threshold, Tick cooldownMs, Tick at
     r.quotaAt = 0;    // live traffic went through it since the last proof
 }
 
-void applyTrafficSuccess(ProxyRecord &r) { r.trafficFailures = 0; }
+void applyTrafficSuccess(ProxyRecord &r, Tick at) {
+    r.trafficFailures = 0;
+    if (at) // a real request answered through this exit: it belongs to the quota pool now
+        r.quotaAt = at;
+}
 
 void allowProxy(ProxyRecord &r) {
     r.allowed = true;

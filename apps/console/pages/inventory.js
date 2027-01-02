@@ -2,7 +2,7 @@ import { h, button, setText } from "../lib/dom.js";
 import { createTable } from "../lib/table.js";
 import { link } from "../lib/pane.js";
 import { directory, proxyAddress, proxyCell } from "../lib/directory.js";
-import { ago, fullTime, ms, num, ratio } from "../lib/format.js";
+import { ago, fullTime, ms, num, ratio, until } from "../lib/format.js";
 import { badge, errorText, label, options } from "../lib/labels.js";
 import { api } from "../lib/api.js";
 import { every } from "../lib/poll.js";
@@ -12,6 +12,12 @@ import { createPill } from "../lib/cards.js";
 import { configHref, fleetHref, hashFor } from "../shell/routes.js";
 
 const when = (at) => (at ? { text: ago(at), title: fullTime(at) } : { text: "Chưa lần nào", tone: "muted" });
+const pool = (row) => {
+  if (row.quota) return { text: "Có quota", tone: "ok", title: "AI service đã trả lời qua proxy này" };
+  if (row.cooling) return { text: "Chờ quota", tone: "warn", title: row.recoverAt ? "Kiểm tra lại " + until(row.recoverAt * 1000) : "Chờ sang ngày UTC mới" };
+  if (row.blocked) return { text: "Bị chặn", tone: "error", title: row.recoverAt ? "Mở lại " + until(row.recoverAt * 1000) : "Đang cách ly" };
+  return row.alive ? { text: "Sống", title: "Kết nối được, chưa thử qua AI service" } : { text: "—", tone: "muted" };
+};
 const member = (row) => {
   const found = directory.byProxy.get(proxyAddress(row.url));
   return found ? { text: found.name, href: fleetHref(found.fleet) } : { text: "Còn trống", tone: "muted" };
@@ -38,6 +44,7 @@ export function mount({ route }) {
       { id: "address", sortKey: "url", label: "Địa chỉ", width: 162, get: (row) => ({ ...proxyCell(row.url), copy: proxyAddress(row.url), copyLabel: "Chép địa chỉ proxy" }) },
       { id: "protocol", sortKey: "protocol", label: "Loại", width: 68, get: (row) => row.protocol?.toUpperCase() },
       { id: "state", sortKey: "state", label: "Trạng thái", width: 156, get: (row) => (row.checking ? { text: "Đang kiểm tra", tone: "info" } : badge("proxy", row.state)) },
+      { id: "pool", label: "Pool", width: 96, get: pool },
       { id: "ms", sortKey: "ms", label: "Độ trễ", width: 60, num: true, get: (row) => ms(row.ms) },
       { id: "quality", sortKey: "quality", label: "Tỷ lệ đạt", width: 68, num: true, get: (row) => ratio(row.quality, 1) },
       { id: "verified", sortKey: "verifiedAt", label: "Đạt lúc", width: 94, num: true, get: (row) => when(row.verifiedAt) },

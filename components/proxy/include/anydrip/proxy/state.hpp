@@ -75,6 +75,19 @@ struct ProxyVerdict {
     const char *reason; // Vietnamese, one sentence; a literal, never allocated per record
 };
 
+// A proxy is useful in more than one way at once, so its meaning is kept as tags instead of one
+// word: alive (the cheap probe passed: it can carry traffic), quota (the AI service itself
+// answered through it: the pool that serves coding agents), cooling (daily quota spent, with the
+// moment it recovers) and blocked (network-level abuse block, a long quarantine).
+struct ProxyTags {
+    bool alive = false;
+    bool quota = false;
+    bool cooling = false;
+    bool blocked = false;
+    Tick recoverAt = 0; // epoch ms of the next check for cooling/blocked, 0 when none is known
+};
+ProxyTags tagsOf(const ProxyRecord &record, const ProxyPolicy &policy, Tick at);
+
 bool admitted(const ProxyRecord &record, const ProxyPolicy &policy);
 ProxyVerdict classify(const ProxyRecord &record, const ProxyPolicy &policy, Tick at);
 const char *stateName(ProxyState state);
@@ -88,7 +101,7 @@ inline bool retained(ProxyState state) {
 void applyCheck(ProxyRecord &record, const ProxyCheck &check, const ProxyPolicy &policy, Tick at);
 // A resolve, connect or tunnel failure seen on live traffic.
 void applyTrafficFailure(ProxyRecord &record, int threshold, Tick cooldownMs, Tick at);
-void applyTrafficSuccess(ProxyRecord &record);
+void applyTrafficSuccess(ProxyRecord &record, Tick at = 0);
 void allowProxy(ProxyRecord &record);
 void blockProxy(ProxyRecord &record);
 } // namespace anydrip

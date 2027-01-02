@@ -109,6 +109,42 @@ void rateLimitCooldownLastsUntilTheReset() {
     applyCheck(shaped, {false, true, "shape_gate", 5}, policy, at);
     CHECK(classify(shaped, policy, at).state == ProxyState::Unchecked && !shaped.due);
 }
+// Every proxy says which pool it is in: alive (reaches the internet), quota (the AI service
+// answered through it), cooling (quota spent, with the moment it recovers) or blocked (abuse).
+void poolTagsFollowTheRecord() {
+    ProxyPolicy policy;
+    policy.protocols = {"http"};
+    policy.admission = Admission::AnyPassing;
+    policy.freshMs = 60'000;
+    policy.quarantineAfter = 3;
+    policy.blockCooldownMs = 7 * 86'400'000;
+    policy.resetAttemptsToFlag = 2;
+    ProxyRecord r;
+    r.url = "http://10.0.0.7:80";
+    CHECK(!tagsOf(r, policy, 0).alive);
+    applyCheck(r, {true, false, "", 5}, policy, 10); // reach probe only
+    auto tags = tagsOf(r, policy, 10);
+    CHECK(tags.alive && !tags.quota && !tags.cooling && !tags.blocked && tags.recoverAt == 0);
+    applyCheck(r, {true, false, "", 5, false, 0, false, true}, policy, 20); // the AI service answered
+    tags = tagsOf(r, policy, 20);
+    CHECK(tags.alive && tags.quota);
+    applyCheck(r, {false, false, "rate_limited", 5, true, 0}, policy, 30);
+    tags = tagsOf(r, policy, 30);
+    CHECK(!tags.alive && !tags.quota && tags.cooling && !tags.blocked);
+    CHECK(tags.recoverAt == 30 + msUntilUtcMidnight(30));
+    const Tick back = r.cooldownUntil; // the wait ends at the next UTC midnight
+    tags = tagsOf(r, policy, back - 1);
+    CHECK(!tags.alive && tags.cooling);
+    applyCheck(r, {true, false, "", 5}, policy, back); // re-check passes: alive, quota not proven
+    tags = tagsOf(r, policy, back);
+    CHECK(tags.alive && !tags.quota && !tags.cooling && tags.recoverAt == 0);
+    ProxyRecord b;
+    b.url = "http://10.0.0.8:80";
+    applyCheck(b, {false, false, "network_blocked", 5, false, 0, true}, policy, 50);
+    tags = tagsOf(b, policy, 50);
+    CHECK(tags.blocked && !tags.cooling && !tags.alive);
+    CHECK(tags.recoverAt == 50 + policy.blockCooldownMs);
+}
 } // namespace
 
 int main() {
@@ -119,6 +155,7 @@ int main() {
     allowedLoopbackEntryIsKept();
     aManualAddMayUseLocalAddresses();
     rateLimitCooldownLastsUntilTheReset();
+    poolTagsFollowTheRecord();
     std::cout << "proxy_endpoint passed\n";
     return 0;
 }
