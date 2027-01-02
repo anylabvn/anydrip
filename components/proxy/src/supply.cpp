@@ -92,6 +92,10 @@ void Supply::configure(const SupplyConfig &next) {
     resize(checkWorkers, config.checkConcurrency, next.checkConcurrency);
     resize(fetchWorkers, config.fetchConcurrency, next.fetchConcurrency);
     config = next;
+    scanConcurrency = std::max(1, next.checkConcurrency);
+    scanWindowAt = 0;
+    scanWindowDone = 0;
+    scanRate = 0;
     policyDirty = true;
     invalidate();
     searchNow();
@@ -228,11 +232,15 @@ const std::vector<ProxyView> &Supply::views() const {
         auto &view = viewsCache[i];
         view.url = record->url;
         view.protocol.assign(record->url, 0, record->url.find(':'));
+        view.exitIp = record->exitIp;
         view.state = verdict.state;
         view.reason = verdict.reason;
         view.checkedAt = record->checkedAt;
         view.failing = failing;
         view.probeFailed = probeFailed;
+        const auto tags = tagsOf(*record, rules, at);
+        view.quota = tags.quota;
+        view.recoverAt = tags.recoverAt;
         const Tick expires = verdict.state == ProxyState::Usable ? record->verifiedAt + rules.freshMs
                               : verdict.state == ProxyState::Cooling ? record->cooldownUntil
                                                                      : 0;
@@ -311,9 +319,12 @@ void Supply::trafficFailure(const std::string &url, int threshold, Tick cooldown
 
 void Supply::trafficSuccess(const std::string &url) {
     auto it = records.find(url);
-    if (it == records.end() || !it->second.trafficFailures)
+    if (it == records.end())
         return;
-    applyTrafficSuccess(it->second);
+    const bool proved = !it->second.quotaAt;
+    if (!it->second.trafficFailures && !proved)
+        return;
+    applyTrafficSuccess(it->second, epoch());
     invalidate();
     persistLater(it->second);
 }
@@ -378,7 +389,8 @@ J Supply::snapshot() const {
         const auto &rules = policy();
         const auto at = epoch();
         std::map<std::string, int> byState, byProtocol, bySource, usableByProtocol;
-        int usable = 0;
+        int usable = 0, alivePool = 0, quotaPool = 0, coolingPool = 0, blockedPool = 0;
+        Tick nextRecover = 0;
         Tick until = steady + scanCapMs;
         for (const auto &[url, record] : records) {
             const auto state = classify(record, rules, at).state;
@@ -387,6 +399,14 @@ J Supply::snapshot() const {
                 ++usable;
                 ++usableByProtocol[std::string(protocol)];
             }
+            const auto tags = tagsOf(record, rules, at);
+            alivePool += tags.alive;
+            quotaPool += tags.quota;
+            coolingPool += tags.cooling;
+            blockedPool += tags.blocked;
+            if ((tags.cooling || tags.blocked) && tags.recoverAt > at &&
+                (!nextRecover || tags.recoverAt < nextRecover))
+                nextRecover = tags.recoverAt;
             ++byState[stateName(state)];
             ++byProtocol[std::string(protocol)];
             for (const auto &name : record.sources)
@@ -409,6 +429,9 @@ J Supply::snapshot() const {
         snapshotByProtocol = toJson(byProtocol);
         snapshotUsableByProtocol = toJson(usableByProtocol);
         snapshotBySource = toJson(bySource);
+        snapshotPools = J{{"alive", alivePool},   {"quota", quotaPool},
+                          {"cooling", coolingPool}, {"blocked", blockedPool},
+                          {"nextRecoverAt", nextRecover}};
         snapshotUntil = until;
         snapshotDirty = false;
     }
@@ -423,6 +446,7 @@ J Supply::snapshot() const {
             {"byProtocol", snapshotByProtocol},
             {"usableByProtocol", snapshotUsableByProtocol},
             {"bySource", snapshotBySource},
+            {"pools", snapshotPools},
             {"rates", {{"checkedPerMinute", checkedRecently.size()}}}};
 }
 } // namespace anydrip

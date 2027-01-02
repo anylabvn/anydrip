@@ -14,6 +14,9 @@ struct ReconcilerConfig {
     std::string routerUrl, inputUrl; // this app's own 9Router and input relay: never a fleet upstream
     Tick intervalMs = 0, backoffMs = 0, backoffMaxMs = 0, verifyMs = 0, applyTimeoutMs = 0;
     int routerTimeoutMs = 0, latencySamples = 0, probeTimeoutMs = 20000;
+    // Per-exit free-quota pacing and the whole-pool 429 storm detector (see traffic.cpp).
+    int dailyBudget = 0, hourlyBudget = 0, budgetReserve = 0, stormPercent = 0, stormMinExits = 0;
+    Tick stormWindowMs = 0;
     static ReconcilerConfig from(const Settings &settings, const std::string &routerUrl);
 };
 
@@ -73,6 +76,9 @@ class Reconciler {
     bool stopped(const std::string &memberId) const; // broken and waiting for the operator
     void used(const std::string &memberId, const std::string &proxy);
     void blocked(const std::string &memberId);
+    // The exit already spent this day's (or this hour's) request budget: it is left out of the pool
+    // until its quota window turns over, instead of sending a request the service would refuse.
+    bool budgetExhausted(const std::string &memberId) const;
     void outcome(const std::string &memberId, const OutputOutcome &outcome);
     void routeFailed(const std::string &memberId, const std::string &proxy);
     void routeReady(const std::string &proxy);
@@ -84,6 +90,15 @@ class Reconciler {
 
   private:
     struct Job; // one planned batch of writes
+    struct MemberBudget {
+        Tick day = 0;
+        int used = 0;
+        std::deque<Tick> recent; // requests in the last hour
+    };
+    void chargeMember(const std::string &memberId, Tick at);
+    // True while the provided gate refuses most exits at once: that is the request shape, not
+    // every exit's quota, so quota marking stops and one warning is logged.
+    bool noteQuotaRefusal(const std::string &fleetId, const std::string &memberId);
     void refreshProviderProbe();
     void local();
     void observeRemote();
@@ -141,6 +156,9 @@ class Reconciler {
     std::map<std::string, std::size_t> appliedKeys; // fleet -> hash of the credential written this run
     std::map<std::string, int> writeErrors;         // fleet -> consecutive rejected writes
     std::map<std::string, std::deque<Tick>> latencies;
+    std::map<std::string, MemberBudget> budgets;                       // member -> request ledger
+    std::map<std::string, std::deque<std::pair<Tick, std::string>>> quotaRefusals; // fleet -> 429 exits
+    Tick gateSuspectUntil = 0;
     mutable std::map<std::string, std::string> memberKeys;      // member -> upstream key
     mutable std::map<std::string, std::string> fleetAuthorities; // fleet -> host:port
     std::set<std::string> dirtyPersist; // fleets whose counters changed since the last local pass

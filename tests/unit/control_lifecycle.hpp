@@ -327,11 +327,12 @@ void lateErrorsDoNotEndARateLimit() {
     applyOutcome(health, answered(429, "quota", 600'000), recovery, 1000);
     for (int i = 0; i < recovery.replaceAfterFailures; ++i)
         applyOutcome(health, answered(502), recovery, 2000); // calls already in flight
-    CHECK(health.cause == "rate_limit" && health.frozen() && health.until == 601'000);
+    const Tick reset = 1000 + msUntilUtcMidnight(1000); // a 429 wait always reaches the UTC reset
+    CHECK(health.cause == "rate_limit" && health.frozen() && health.until == reset);
     // The wait resets the trend: late errors never accumulate toward a replacement.
     CHECK(health.consecutive == 0);
     applyOutcome(health, answered(200), recovery, 3000);
-    CHECK(health.frozen() && health.until == 601'000); // a late success does not end it either
+    CHECK(health.frozen() && health.until == reset); // a late success does not end it either
 
     MemberHealth auth;
     for (int i = 1; i < recovery.replaceAfterFailures; ++i)
@@ -423,12 +424,13 @@ void rateLimitWaitSurvivesProxyDeath() {
     supply[0].state = ProxyState::Quarantine;
     replaceMembers(w.fleets, supply, {{}, {}, at + 1}, defaults());
     // The refusal is replaced whole at once, but its own wait survives the proxy death.
+    const Tick reset = at + msUntilUtcMidnight(at); // the 429 wait reaches the UTC reset
     CHECK(fleet.members.size() == 2 && fleet.members[1].standby &&
-          fleet.members[0].health.until == at + 600'000);
-    expireHealth(fleet.members[0].health, at + 599'000);
+          fleet.members[0].health.until == reset);
+    expireHealth(fleet.members[0].health, reset - 1);
     CHECK(fleet.members[0].health.frozen());
-    expireHealth(fleet.members[0].health, at + 600'000);
-    replaceMembers(w.fleets, supply, {{}, {}, at + 600'000}, defaults());
+    expireHealth(fleet.members[0].health, reset);
+    replaceMembers(w.fleets, supply, {{}, {}, reset}, defaults());
     CHECK(fleet.members.size() == 2 && fleet.members[1].standby);
 }
 
@@ -533,7 +535,8 @@ void memberReasonCodes() {
     applyOutcome(fleet.members[0].health, answered(429, "quota", 600'000), recovery, 1000);
     applyOutcome(fleet.members[1].health, answered(401, "auth"), recovery, 1000);
     J rows = fleetStatus(fleet, facts, 2000)["members"];
-    CHECK(rows[0]["reasonCode"] == "rate_limit" && rows[0]["nextAttemptAt"] == 601'000);
+    CHECK(rows[0]["reasonCode"] == "rate_limit" &&
+          rows[0]["nextAttemptAt"] == 1000 + msUntilUtcMidnight(1000));
     CHECK(rows[1]["reasonCode"] == "auth" && rows[1]["nextAttemptAt"].is_null());
 }
 
@@ -907,13 +910,17 @@ void rateLimitWaitExtends() {
     MemberHealth health;
     const Tick at = 1'000'000;
     applyOutcome(health, answered(429, "quota", 120'000), recovery, at);
-    CHECK(health.circuit == "cooldown" && health.cause == "rate_limit" && health.until == at + 120'000);
+    const Tick reset = at + msUntilUtcMidnight(at); // the 429 wait reaches the UTC reset
+    CHECK(health.circuit == "cooldown" && health.cause == "rate_limit" && health.until == reset);
     applyOutcome(health, answered(429, "quota", 600'000), recovery, at + 1);
-    CHECK(health.until == at + 1 + 600'000);
-    applyOutcome(health, answered(429, "quota", 1'000), recovery, at + 2);
-    CHECK(health.until == at + 1 + 600'000);
-    applyOutcome(health, answered(502), recovery, at + 3);
-    CHECK(health.circuit == "cooldown" && health.cause == "rate_limit" && health.until == at + 1 + 600'000);
+    CHECK(health.until == reset);
+    // After that reset, the next 429 waits for the following one.
+    const Tick next = reset + 1;
+    applyOutcome(health, answered(429, "quota", 1'000), recovery, next);
+    const Tick held = next + msUntilUtcMidnight(next);
+    CHECK(health.until == held);
+    applyOutcome(health, answered(502), recovery, next + 1);
+    CHECK(health.circuit == "cooldown" && health.cause == "rate_limit" && health.until == held);
 }
 
 // Standby successors holding a proxy count toward demand, even while the fleet is paused.
@@ -1216,8 +1223,61 @@ void providerCheckWithoutFreshSessionDoesNotRetry() {
     std::filesystem::remove_all(root, ignored);
 }
 
-// A persistent 429 cools the proxy for the server's Retry-After, is not rechecked early, and is
-// rechecked as soon as the cooldown ends even when recheckMs is much longer.
+// A refusal is read from the body, not only the status: "only from within OpenCode" is about our
+// request shape (no verdict on the exit), while the abuse message is the network-level block that
+// removes the exit for the long quarantine.
+void providerRefusalsAreClassifiedByBody() {
+    const auto root = std::filesystem::temp_directory_path() / ("anydrip-provider-body-" + uid());
+    std::filesystem::create_directories(root);
+    {
+        TransportConfig transport;
+        transport.sourceBytes = 1024 * 1024;
+        configureTransport(transport);
+        ScriptedHttpFixture proxy({
+            {"HTTP/1.1 403 Forbidden",
+             "OpenCode's free tier can only be used from within OpenCode. Download it at https://opencode.ai", {}},
+            {"HTTP/1.1 403 Forbidden",
+             "OpenCode's free models aren't available from your current network because we've detected abusive "
+             "traffic from this IP address.", {}},
+        });
+        Database db((root / "state.db").string());
+        ProxyRecord record;
+        record.url = "http://127.0.0.1:" + std::to_string(proxy.port);
+        record.allowed = true;
+        record.total = 1;
+        record.passed = 1;
+        record.verifiedAt = record.checkedAt = epoch();
+        record.addedAt = epoch();
+        db.put("proxy:" + record.url, record.json());
+        JobQueue queue;
+        SupplyHooks hooks{[&](std::function<void()> job) { queue.post(std::move(job)); },
+                          [](std::string, std::string, J) {}, [] {}};
+        Supply supply(db, root.string(), hooks);
+        auto config = providerSupplyConfig();
+        config.policy.blockCooldownMs = 7 * 86'400'000;
+        supply.configure(config);
+        supply.setProviderProbe(opencodeProviderProbe("http://provider.test/chat/completions", 100));
+        supply.setNeed(1);
+        supply.recheck(record.url);
+        CHECK(waitSupply(supply, queue, [&] { return proxy.seen().size() >= 1; }));
+        queue.drain();
+        supply.pulse();
+        CHECK(supply.views().size() == 1 && supply.views()[0].state == ProxyState::Usable);
+        supply.recheck(record.url);
+        CHECK(waitSupply(supply, queue, [&] { return proxy.seen().size() >= 2; }));
+        queue.drain();
+        supply.pulse();
+        CHECK(supply.views().size() == 1 && supply.views()[0].state == ProxyState::Cooling);
+        const auto rows = supply.list({{"filter", {{"state", "cooling"}}}});
+        CHECK(rows["total"] == 1 && rows["rows"][0]["error"] == "network_blocked");
+        supply.stop();
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+}
+
+// A persistent 429 is the daily free quota: the proxy cools until the next UTC reset (Retry-After
+// is jittered and must not shorten that) and is not rechecked early.
 void providerCheckCoolingLifecycle() {
     const auto root = std::filesystem::temp_directory_path() / ("anydrip-provider-cool-" + uid());
     std::filesystem::create_directories(root);
@@ -1257,24 +1317,17 @@ void providerCheckCoolingLifecycle() {
         const auto rows = supply.list({{"filter", {{"state", "cooling"}}}});
         CHECK(rows["total"] == 1);
         const Tick cooldownUntil = rows["rows"][0]["cooldownUntil"].get<Tick>();
-        CHECK(cooldownUntil >= before + 1900); // the server's Retry-After beat the 100ms provider wait
+        CHECK(cooldownUntil >= before + msUntilUtcMidnight(before)); // past Retry-After: to the reset
         CHECK(proxy.seen().size() == 2);
         supply.setNeed(0); // even with demand met, a cooling proxy is rechecked when its wait ends
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         queue.drain();
         supply.pulse();
         CHECK(proxy.seen().size() == 2); // not rechecked while cooling
-        CHECK(waitSupply(supply, queue, [&] {
-            const auto &views = supply.views();
-            return views.size() == 1 && views[0].state == ProxyState::Usable;
-        }, 6000));
         const auto requests = proxy.seen();
-        CHECK(requests.size() == 3);
         const auto first = requestHeaders(requests[0])["x-opencode-session"];
         const auto second = requestHeaders(requests[1])["x-opencode-session"];
-        const auto third = requestHeaders(requests[2])["x-opencode-session"];
-        CHECK(first.starts_with("ses_") && second.starts_with("ses_") && third.starts_with("ses_"));
-        CHECK(first != second && second != third && first != third);
+        CHECK(first.starts_with("ses_") && second.starts_with("ses_") && first != second);
         supply.stop();
     }
     std::error_code ignored;

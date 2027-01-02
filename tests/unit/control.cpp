@@ -225,10 +225,10 @@ void memberHealth() {
     CHECK(health.circuit == "closed");
 
     CHECK(applyOutcome(health, answered(429, "quota", 5'000'000), recovery, at) == HealthEffect::RateLimited);
-    CHECK(health.until == at + 5'000'000 && health.frozen());
+    CHECK(health.until == at + msUntilUtcMidnight(at) && health.frozen()); // wait reaches the UTC reset
     retryHealth(health);
     applyOutcome(health, answered(429, "quota", 1), recovery, at);
-    CHECK(health.until == at + recovery.rateLimitWaitSec * 1000LL);
+    CHECK(health.until == at + msUntilUtcMidnight(at));
     expireHealth(health, health.until);
     CHECK(health.circuit == "closed");
 
@@ -281,11 +281,12 @@ void proxyStates() {
     applyTrafficFailure(r, 2, 500, 61);
     CHECK(classify(r, policy, 62).state == ProxyState::Cooling);
     CHECK(classify(r, policy, 600).state == ProxyState::Stale); // must pass a check again
-    // A provider 429 through this exit cools the proxy for the wait it was given.
+    // A provider 429 through this exit cools the proxy until the next daily reset.
     applyCheck(r, {false, false, "rate_limited", 5, true, 1000}, policy, 700);
+    const Tick reset = 700 + msUntilUtcMidnight(700);
     CHECK(classify(r, policy, 700).state == ProxyState::Cooling);
-    CHECK(classify(r, policy, 1699).state == ProxyState::Cooling);
-    CHECK(classify(r, policy, 1700).state == ProxyState::Stale);
+    CHECK(classify(r, policy, reset - 1).state == ProxyState::Cooling);
+    CHECK(classify(r, policy, reset).state == ProxyState::Stale);
     blockProxy(r);
     policy.admission = Admission::AnyPassing;
     CHECK(classify(r, policy, 700).state == ProxyState::Blocked);
@@ -1353,6 +1354,7 @@ int main() {
     providerCheckRotatesSessionOn429();
     providerCheckWithoutFreshSessionDoesNotRetry();
     providerCheckCoolingLifecycle();
+    providerRefusalsAreClassifiedByBody();
     cooledProxyRechecksAndRecovers();
     trustedLoopbackSourceChanges();
     reconcilerProviderProbeFollowsFleetChanges();

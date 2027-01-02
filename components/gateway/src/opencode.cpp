@@ -1,6 +1,7 @@
 #include "anydrip/gateway/opencode.hpp"
 #include "anydrip/network/opencode_tls.hpp"
 #include <map>
+#include <mutex>
 #include <regex>
 #ifdef _WIN32
 #include <windows.h>
@@ -431,36 +432,18 @@ std::string opencodeBaseUrl(const std::string &baseUrl) {
     return url;
 }
 
+// A member keeps one identity for the life of the process; its timestamp prefix must be a real
+// millisecond of the client's clock, so the id is minted by the client generator, not hashed.
 std::string opencodeSession(const std::string &memberId, bool fresh) {
     if (fresh)
         return opencodeSessionId();
-    std::uint64_t h = 1469598103934665603ull;
-    for (const unsigned char c : memberId) {
-        h ^= c;
-        h *= 1099511628211ull;
-    }
-    auto next = [&h]() {
-        h += 0x9e3779b97f4a7c15ull;
-        std::uint64_t z = h;
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-        return z ^ (z >> 31);
-    };
-    static constexpr char hex[] = "0123456789abcdef";
-    static constexpr char b62[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    const std::uint64_t time = next() & ((1ull << 36) - 1);
-    const std::uint64_t value = ~(time * 0x1000ull + 1ull) & ((1ull << 48) - 1);
-    std::string out = "ses_";
-    for (int i = 11; i >= 0; --i)
-        out.push_back(hex[(value >> (4 * i)) & 0xf]);
-    std::uint64_t b = next();
-    for (int i = 0; i < 14; ++i) {
-        if (b == 0)
-            b = next();
-        out.push_back(b62[b % 62]);
-        b /= 62;
-    }
-    return out;
+    static std::mutex lock;
+    static std::map<std::string, std::string> sessions;
+    std::lock_guard guard(lock);
+    auto [it, inserted] = sessions.try_emplace(memberId);
+    if (inserted)
+        it->second = opencodeSessionId();
+    return it->second;
 }
 
 std::string opencodeUserAgent(const std::string &configured) {

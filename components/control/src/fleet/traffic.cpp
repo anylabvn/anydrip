@@ -1,8 +1,10 @@
 #include "anydrip/control/reconciler.hpp"
+#include "anydrip/proxy/state.hpp"
 
 namespace anydrip {
 namespace {
 constexpr Tick msPerSecond = 1000;
+constexpr Tick dayMs = 86400000, hourMs = 3600000;
 }
 
 void Reconciler::rebuildMemberIndex() {
@@ -98,6 +100,66 @@ void Reconciler::blocked(const std::string &memberId) {
         hooks.log("fleet", "request_blocked", {{"provider", memberId}, {"level", "warn"}});
 }
 
+bool Reconciler::budgetExhausted(const std::string &memberId) const {
+    if (config.dailyBudget <= 0 && config.hourlyBudget <= 0)
+        return false;
+    const auto found = budgets.find(memberId);
+    if (found == budgets.end())
+        return false;
+    const Tick at = epoch();
+    const auto &budget = found->second;
+    if (budget.day != at / dayMs)
+        return false; // the UTC day turned over: the free quota refilled
+    if (config.dailyBudget > 0 &&
+        budget.used >= std::max(1, config.dailyBudget - config.budgetReserve))
+        return true;
+    if (config.hourlyBudget > 0) {
+        int last = 0;
+        for (auto it = budget.recent.rbegin(); it != budget.recent.rend() && at - *it < hourMs; ++it)
+            ++last;
+        if (last >= config.hourlyBudget)
+            return true;
+    }
+    return false;
+}
+
+void Reconciler::chargeMember(const std::string &memberId, Tick at) {
+    auto &budget = budgets[memberId];
+    const Tick day = at / dayMs;
+    if (budget.day != day) {
+        budget.day = day;
+        budget.used = 0;
+    }
+    ++budget.used; // one call is one request: a cache hit costs the same quota
+    budget.recent.push_back(at);
+    while (!budget.recent.empty() && at - budget.recent.front() >= hourMs)
+        budget.recent.pop_front();
+}
+
+bool Reconciler::noteQuotaRefusal(const std::string &fleetId, const std::string &memberId) {
+    const Tick at = epoch();
+    auto &log = quotaRefusals[fleetId];
+    log.emplace_back(at, memberId);
+    while (!log.empty() && at - log.front().first > config.stormWindowMs)
+        log.pop_front();
+    std::set<std::string> exits;
+    for (const auto &entry : log)
+        exits.insert(entry.second);
+    int active = 0;
+    if (const auto *state = fleet(fleetId))
+        for (const auto &member : state->members)
+            if (member.active() && !member.standby && !member.retiring)
+                ++active;
+    const bool storm = int(exits.size()) >= config.stormMinExits && active > 0 &&
+                       100 * int(exits.size()) >= config.stormPercent * active;
+    if (storm && gateSuspectUntil <= at) {
+        gateSuspectUntil = at + config.stormWindowMs;
+        hooks.log("fleet", "provider_gate_suspect",
+                  {{"fleet", fleetId}, {"exits", int(exits.size())}, {"active", active}, {"level", "warn"}});
+    }
+    return gateSuspectUntil > at;
+}
+
 void Reconciler::outcome(const std::string &memberId, const OutputOutcome &result) {
     if (result.probe)
         probesInFlight.erase(memberId);
@@ -163,6 +225,13 @@ void Reconciler::blame(const std::string &memberId, const OutputOutcome &result)
         return;
     }
     const auto recovery = state->fleet.recovery(config.defaults);
+    chargeMember(memberId, epoch());
+    // A quota refusal is only the exit's own verdict while the rest of the pool still answers.
+    // Many different exits refused in the same short window mean the service refuses the request
+    // shape (the client gate), so the exits are not marked and the operator is told once.
+    if ((result.status == 429 || result.error == "quota") && !result.cancelled &&
+        noteQuotaRefusal(state->fleet.id, memberId))
+        return;
     const auto before = member->health.circuit;
     const auto beforeRequests = member->health.requests;
     const auto beforeFailures = member->health.failures;
@@ -179,10 +248,12 @@ void Reconciler::blame(const std::string &memberId, const OutputOutcome &result)
     if (effect == HealthEffect::ProxyFailure)
         routeFailed(memberId, result.proxy);
     // A 429 is the service's verdict on this exit address: take the proxy out of the pool until
-    // the wait ends so the next member is not bound to the same exhausted address.
+    // the wait ends so the next member is not bound to the same exhausted address. The free tier
+    // refills at UTC midnight and its Retry-After is jittered, so the wait always reaches it.
     if (effect == HealthEffect::RateLimited && !result.proxy.empty())
         supply.trafficFailure(result.proxy, 1,
-                              std::max<Tick>(recovery.rateLimitWaitSec * msPerSecond, result.retryAfterMs));
+                              std::max<Tick>({recovery.rateLimitWaitSec * msPerSecond, result.retryAfterMs,
+                                              msUntilUtcMidnight(epoch())}));
     if (effect == HealthEffect::Success) {
         auto &samples = latencies[memberId];
         // On a failover, the final member's own attempt is the latency that belongs to it.

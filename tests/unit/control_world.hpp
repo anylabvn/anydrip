@@ -133,7 +133,8 @@ struct World {
 std::vector<ProxyView> proxies(int count) {
     std::vector<ProxyView> result;
     for (int i = 1; i <= count; ++i)
-        result.push_back({"http://10.0.0." + std::to_string(i) + ":80", "http", ProxyState::Usable, ""});
+        result.push_back({"http://10.0.0." + std::to_string(i) + ":80", "http", {}, false, 0,
+                          ProxyState::Usable, ""});
     return result;
 }
 

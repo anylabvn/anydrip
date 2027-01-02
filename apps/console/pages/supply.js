@@ -1,7 +1,7 @@
 import { h, button } from "../lib/dom.js";
 import { createTable } from "../lib/table.js";
 import { pane, link } from "../lib/pane.js";
-import { num, ratio } from "../lib/format.js";
+import { num, ratio, until } from "../lib/format.js";
 import { badge } from "../lib/labels.js";
 import { createMetric, createPill } from "../lib/cards.js";
 import { hashFor } from "../shell/routes.js";
@@ -41,6 +41,17 @@ function createHero() {
 
 export function mount({ route, setTitle }) {
   const hero = createHero();
+  // Pools say what a proxy is good for, not only whether it answered: alive reaches the
+  // internet, quota is an exit the AI service already answered through, cooling waits for the
+  // quota to reset, and blocked is an abuse block it will not come back from soon.
+  const pools = createTable({
+    key: (row) => row.id, label: "Theo pool",
+    columns: [
+      { id: "name", label: "Pool", min: 150, get: (row) => ({ text: row.name, title: row.title }) },
+      { id: "count", label: "Số proxy", width: 80, num: true, get: (row) => num(row.count) },
+      { id: "note", label: "Ghi chú", min: 100, get: (row) => ({ text: row.note || "—", tone: row.tone }) },
+    ],
+  });
   const states = createTable({
     key: (row) => row.state, label: "Theo trạng thái", sort: { id: "count", dir: "desc" },
     columns: [
@@ -83,7 +94,7 @@ export function mount({ route, setTitle }) {
     monitor: h("div", { class: "hop-page" },
       h("p", { class: "page-note" }, "Proxy được cấp theo nhu cầu của các nhóm cộng phần dự phòng. Khi thiếu, AnyDrip tự tải nguồn và kiểm tra; biểu đồ theo thời gian ở mục Biểu đồ."),
       hero.root,
-      h("div", { class: "columns two" }, pane("Theo trạng thái", {}, states.root), pane("Theo loại", {}, protocols.root)),
+      h("div", { class: "columns three" }, pane("Theo pool", {}, pools.root), pane("Theo trạng thái", {}, states.root), pane("Theo loại", {}, protocols.root)),
       h("div", { class: "columns two grow" }, pane("Theo nguồn", { links: [link("Sửa nguồn", "#sources")] }, sources.root), settings.root)),
   });
   view = {
@@ -101,6 +112,14 @@ export function mount({ route, setTitle }) {
       hero.update({ supply, series: snapshot.series });
       const emptyLook = supply.total ? null : { icon: "shield", title: "Chưa có proxy nào" };
       const emptyAction = supply.total ? null : [link("Thêm nguồn proxy", "#sources"), link("Nhập proxy", "#inventory")];
+      const p = supply.pools || {};
+      const back = p.nextRecoverAt ? until(p.nextRecoverAt * 1000) : null;
+      pools.update([
+        { id: "alive", name: "Sống", title: "Kiểm tra kết nối đạt: dùng được cho lưu lượng", count: p.alive || 0 },
+        { id: "quota", name: "Có quota", title: "AI service đã trả lời qua proxy này: ưu tiên ghép vào nhóm", count: p.quota || 0, note: "ưu tiên", tone: "ok" },
+        { id: "cooling", name: "Chờ quota", title: "Bị 429, chờ sang ngày UTC mới thì kiểm tra lại", count: p.cooling || 0, note: back ? "hồi lại " + back : null, tone: "warn" },
+        { id: "blocked", name: "Bị chặn", title: "403 abuse: cách ly dài hạn", count: p.blocked || 0, note: back ? "mở lại " + back : null, tone: "error" },
+      ]);
       states.update(Object.entries(supply.byState || {}).map(([state, count]) => ({ state, count, total: supply.total })),
         "Thêm nguồn proxy hoặc nhập tay để bắt đầu thống kê.", emptyAction, emptyLook);
       protocols.update(Object.entries(supply.byProtocol || {}).map(([id, total]) => ({ id, total, usable: supply.usableByProtocol?.[id] ?? 0 })),

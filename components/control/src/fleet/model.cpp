@@ -110,6 +110,7 @@ FleetDefaults FleetDefaults::from(const Settings &settings) {
                   settings.integer("fleet.refusalStreakBeforeStop"),
                   settings.flag("fleet.proveBeforeServing")};
     d.maxMembers = settings.integer("fleet.maxMembers");
+    d.subnetCap = settings.integer("proxy.subnetCap");
     return d;
 }
 

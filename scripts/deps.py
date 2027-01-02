@@ -15,6 +15,7 @@ sources = {
     "https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip": "1d3049dd0f830a025a53105fc79fd2ab9431aea99e137809d064d8ee8356b032",
     "https://curl.se/windows/dl-8.24.0_4/curl-8.24.0_4-win64-mingw.zip": "0dde57adcdb805c3eb0a1200d944527c19c16bddc84c5465ce3efdad7b4e4064",
     "https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp": "aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63",
+    "https://github.com/anylabvn/anydrip/releases/download/deps-openssl-3.5.0-mingw/openssl-3.5.0-mingw.zip": "a0db96f022dcf1cc3a0698256ed9400f307517ba10d8ea1efddc4860e30ef8c4",
 }
 
 

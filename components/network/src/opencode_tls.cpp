@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <vector>
@@ -785,14 +786,32 @@ void OpencodeExchange::cancel() {
 
 int OpencodeExchange::connectCode() const { return state ? state->connectStatus : 0; }
 
+// The free tier refuses a session id that is not built the way the OpenCode client builds it
+// (a 12-hex complemented-millisecond prefix and a 14-character base62 tail), so this mirrors that
+// generator: the prefix is ~(timestamp_ms * 4096 + counter) in its low 48 bits, the counter is
+// 12 bits and rolls the timestamp over instead of spilling into it, and the tail is random.
 std::string opencodeSessionId() {
     static constexpr char hex[] = "0123456789abcdef";
     static constexpr char b62[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    static std::atomic<std::uint64_t> calls{0};
-    const std::uint64_t ms = std::uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                              std::chrono::system_clock::now().time_since_epoch())
-                                              .count());
-    const std::uint64_t value = ~(ms * 0x1000ull + 1ull) & ((1ull << 48) - 1);
+    static std::mutex lock;
+    static std::uint64_t lastTime = 0, counter = 0;
+    const std::uint64_t stamp = std::uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  std::chrono::system_clock::now().time_since_epoch())
+                                                  .count());
+    std::uint64_t value = 0;
+    {
+        std::lock_guard guard(lock);
+        if (stamp > lastTime) {
+            lastTime = stamp;
+            counter = 0;
+        }
+        if (counter == 0xfff) {
+            ++lastTime;
+            counter = 0;
+        }
+        ++counter;
+        value = ~(lastTime * 0x1000ull + counter) & ((1ull << 48) - 1);
+    }
     std::string out = "ses_";
     for (int i = 11; i >= 0; --i)
         out.push_back(hex[(value >> (4 * i)) & 0xf]);
@@ -803,11 +822,9 @@ std::string opencodeSessionId() {
                std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^
                (seeds.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ull);
     }());
-    std::uint64_t b = gen() ^ (calls.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ull);
-    for (int i = 0; i < 14; ++i) {
-        out.push_back(b62[b % 62]);
-        b /= 62;
-    }
+    std::uniform_int_distribution<int> pick(0, 61);
+    for (int i = 0; i < 14; ++i)
+        out.push_back(b62[pick(gen)]);
     return out;
 }
 

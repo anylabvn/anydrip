@@ -10,7 +10,9 @@
 
 namespace anydrip {
 struct ProxyView {
-    std::string url, protocol;
+    std::string url, protocol, exitIp;
+    bool quota = false;   // the AI service answered through it: it belongs to the quota pool
+    Tick recoverAt = 0;   // cooling or blocked: when it is checked again
     ProxyState state = ProxyState::Unchecked;
     const char *reason = ""; // a literal from classify: no allocation per record
     Tick checkedAt = 0;   // last probe of this proxy
@@ -82,7 +84,8 @@ class Supply {
     void fetchDue();
     void fetchFinished(const std::string &name, const std::string &revision, std::string data, std::string error);
     void checkDue();
-    void startCheck(const ProxyRecord &record);
+    void startCheck(const ProxyRecord &record, bool provider);
+    void noteScanRate(); // adapt the check concurrency to the throughput it buys
     void searchNow(); // forget the backoff: something relevant changed
     void searchFellShort();
     void checkFinished(const std::string &url, Tick addedAt, const ProxyCheck &check);
@@ -101,10 +104,14 @@ class Supply {
     mutable int usableCache = 0;
     mutable Tick usableUntil = 0;
     mutable bool usableDirty = true;
+    // Usable proxies whose quota the AI service itself confirmed; a provider request is only spent
+    // while fewer than demand (need + reserve) are confirmed.
+    mutable int quotaConfirmedCache = 0;
     mutable bool snapshotDirty = true;
     mutable Tick snapshotUntil = 0;
     mutable int snapshotTotal = 0, snapshotUsable = 0;
     mutable J snapshotByState, snapshotByProtocol, snapshotUsableByProtocol, snapshotBySource;
+    mutable J snapshotPools; // alive / quota / cooling / blocked counts
     mutable bool candidatesCache = false;
     mutable Tick candidatesUntil = 0;
     mutable bool candidatesDirty = true;
@@ -118,6 +125,7 @@ class Supply {
     std::map<std::string, ProxyRecord> records;
     std::map<std::string, J> feeds;
     std::set<std::string> checking, fetching;
+    std::set<std::string> confirming; // checking, with the provider request (quota proof) included
     std::unordered_set<std::string> dirtyRecords;
     std::vector<PendingCheck> keepQueue, spareQueue;
     std::size_t keepPos = 0, sparePos = 0;
@@ -133,6 +141,11 @@ class Supply {
     std::vector<RetiredPool> retiredWorkers;
     std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
     int need = 0, roundStarted = 0;
+    // Effective check concurrency: the configured value is the ceiling, a floor keeps a busy
+    // network from starving the scan, and every window of completions nudges it up or down.
+    int scanConcurrency = 1, scanWindowDone = 0;
+    Tick scanWindowAt = 0;
+    double scanRate = 0;
     Tick backoff = 0, pausedUntil = 0;
 };
 } // namespace anydrip

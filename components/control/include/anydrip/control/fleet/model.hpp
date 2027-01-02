@@ -19,6 +19,7 @@ struct Recovery {
 struct FleetDefaults {
     Recovery recovery;
     int maxMembers = 1;
+    int subnetCap = 0; // bound exits sharing one /24 (IPv4) or /64 (IPv6); 0: no cap
     static FleetDefaults from(const Settings &settings);
 };
 
