@@ -26,6 +26,7 @@ SupplyConfig SupplyConfig::from(const Settings &settings, const std::string &pro
     c.checkProvider = settings.flag("proxy.checkProvider");
     c.reserve = settings.integer("proxy.reserve");
     c.checkConcurrency = settings.integer("proxy.checkConcurrency");
+    c.checkConcurrencyMin = settings.integer("proxy.checkConcurrencyMin");
     c.checkBatch = settings.integer("proxy.checkBatch");
     c.probeTimeoutMs = settings.integer("proxy.checkTimeoutMs");
     c.fetchConcurrency = settings.integer("proxy.fetchConcurrency");

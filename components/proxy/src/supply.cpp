@@ -92,6 +92,10 @@ void Supply::configure(const SupplyConfig &next) {
     resize(checkWorkers, config.checkConcurrency, next.checkConcurrency);
     resize(fetchWorkers, config.fetchConcurrency, next.fetchConcurrency);
     config = next;
+    scanConcurrency = std::max(1, next.checkConcurrency);
+    scanWindowAt = 0;
+    scanWindowDone = 0;
+    scanRate = 0;
     policyDirty = true;
     invalidate();
     searchNow();

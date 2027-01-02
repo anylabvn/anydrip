@@ -5,6 +5,7 @@
 namespace anydrip {
 namespace {
 constexpr long probeNoContent = 204;               // probe contract: empty success
+constexpr Tick scanWindowMs = 3000;                // window over which the scan rate is judged
 constexpr std::string_view probeBody = "anydrip-ok"; // probe contract: success body
 
 // What the AI service's refusal actually says. A free-tier 429 is one status for two different
@@ -158,8 +159,30 @@ void Supply::startCheck(const ProxyRecord &record, bool provider) {
 // demand, a bounded round of new and failed ones followed by a growing pause.
 // A full scan builds the two candidate queues; completions drain them without rescanning the
 // whole inventory, so a busy check pool does not turn every finished probe into an O(N) pass.
+void Supply::noteScanRate() {
+    const Tick at = now();
+    if (!scanWindowAt) {
+        scanWindowAt = at;
+        scanWindowDone = 0;
+    }
+    ++scanWindowDone;
+    const Tick elapsed = at - scanWindowAt;
+    if (elapsed < scanWindowMs)
+        return;
+    const double rate = double(scanWindowDone) * 1000.0 / double(elapsed);
+    const int ceiling = std::max(1, config.checkConcurrency);
+    const int floorValue = std::clamp(config.checkConcurrencyMin, 1, ceiling);
+    if (scanRate > 0 && rate < scanRate * 0.95)
+        scanConcurrency = std::max(floorValue, scanConcurrency * 3 / 4); // more threads bought less
+    else if (scanConcurrency < ceiling)
+        scanConcurrency = std::min(ceiling, scanConcurrency + std::max(1, scanConcurrency / 2));
+    scanRate = rate;
+    scanWindowAt = at;
+    scanWindowDone = 0;
+}
+
 void Supply::checkDue() {
-    if (!probeConfigured() || int(checking.size()) >= config.checkConcurrency)
+    if (!probeConfigured() || int(checking.size()) >= scanConcurrency)
         return;
     const auto steady = now();
     const bool scanned = scanDirty || steady >= nextScanAt;
@@ -263,7 +286,7 @@ void Supply::checkDue() {
     if (keepPos < keepQueue.size()) {
         const auto &rules = policy();
         const auto at = epoch();
-        while (int(checking.size()) < config.checkConcurrency && keepPos < keepQueue.size()) {
+        while (int(checking.size()) < scanConcurrency && keepPos < keepQueue.size()) {
             const auto &pending = keepQueue[keepPos++];
             const auto it = records.find(pending.url);
             if (it == records.end() || checking.contains(pending.url) || it->second.checkedAt != pending.checkedAt)
@@ -292,7 +315,7 @@ void Supply::checkDue() {
             nextScanAt = std::max(nextScanAt, pausedUntil);
         return;
     }
-    while (int(checking.size()) < config.checkConcurrency && sparePos < spareQueue.size()) {
+    while (int(checking.size()) < scanConcurrency && sparePos < spareQueue.size()) {
         if (roundStarted >= config.checkBatch) {
             // Unchecked candidates are not a shortage: keep draining them across batches instead
             // of rescanning the inventory to discover the same queue again.
@@ -317,6 +340,7 @@ void Supply::checkDue() {
 void Supply::checkFinished(const std::string &url, Tick addedAt, const ProxyCheck &check) {
     checking.erase(url);
     confirming.erase(url);
+    noteScanRate();
     auto it = records.find(url);
     const bool cacheValid = !usableDirty;
     // Removed (and possibly added again) while the probe was running.

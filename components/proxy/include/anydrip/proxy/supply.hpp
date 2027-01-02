@@ -83,6 +83,7 @@ class Supply {
     void fetchFinished(const std::string &name, const std::string &revision, std::string data, std::string error);
     void checkDue();
     void startCheck(const ProxyRecord &record, bool provider);
+    void noteScanRate(); // adapt the check concurrency to the throughput it buys
     void searchNow(); // forget the backoff: something relevant changed
     void searchFellShort();
     void checkFinished(const std::string &url, Tick addedAt, const ProxyCheck &check);
@@ -137,6 +138,11 @@ class Supply {
     std::vector<RetiredPool> retiredWorkers;
     std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
     int need = 0, roundStarted = 0;
+    // Effective check concurrency: the configured value is the ceiling, a floor keeps a busy
+    // network from starving the scan, and every window of completions nudges it up or down.
+    int scanConcurrency = 1, scanWindowDone = 0;
+    Tick scanWindowAt = 0;
+    double scanRate = 0;
     Tick backoff = 0, pausedUntil = 0;
 };
 } // namespace anydrip
