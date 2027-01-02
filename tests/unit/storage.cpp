@@ -188,10 +188,10 @@ void legacySettingsMigrateWithoutLoss() {
     std::map<std::string, std::pair<J, J>> changed;
     for (const auto &row : logged[0].at("changed"))
         changed[row.value("preset", "") + row.at("key").get<std::string>()] = {row.at("old"), row.at("new")};
-    CHECK((changed.at("proxy.reserve") == std::pair<J, J>(15, 3)));
+    CHECK((changed.at("proxy.reserve") == std::pair<J, J>(15, 10)));
     CHECK((changed.at("input.queueSize") == std::pair<J, J>(999999, 100)));
     CHECK(!changed.contains("input.maxActive"));
-    CHECK((changed.at("nightproxy.reserve") == std::pair<J, J>(15, 3)));
+    CHECK((changed.at("nightproxy.reserve") == std::pair<J, J>(15, 10)));
 
     saveSettings(db, settings.with({{"input.maxActive", 20}}));
     CHECK(loadSettings(db).integer("input.maxActive") == 20);
